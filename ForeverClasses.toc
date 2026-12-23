@@ -1,8 +1,8 @@
 ## Interface: 16001, 11505, 11506
-## Title: |cff00ccffForeverClasses|r |cffffaa00(Beta-Test)|r
+## Title: |cff00ccffForeverClasses|r
 ## Notes: Lightweight Personal Resource HUD (Health, Power, Upcoming Heals) for WoW Forever
 ## Author: Miloud
-## Version: 1.0.3
+## Version: 1.0.4
 ## SavedVariables: ForeverClassesDB
 
 Config.lua

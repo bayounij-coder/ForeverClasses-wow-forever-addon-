@@ -64,7 +64,6 @@ FC.Defaults = {
     autoFade = true,           -- Fade HUD when out of combat, at full health/power, no target
     autoFadeAlpha = 0.35,      -- Resting alpha when faded out (default 35%)
     showTotems = true,         -- Show Shaman Totem Bar below panel when totems are active
-    showAbsorbs = true,        -- Show damage absorption shields on health bar
     showPoisonTracker = true,  -- Show Rogue poison tracking dock below power bar
     poisonAlertThreshold = 15, -- Low poison charges threshold for amber alert
     poisonSoundAlert = true,   -- Sound alert on low poison charges
@@ -212,7 +211,6 @@ FC.PER_CHAR_SETTINGS = {
     "cooldownPulse",
     "classColorHealth",
     "showIncomingHeals",
-    "showAbsorbs",
     "showComboPoints",
     "showTotems",
     "lowHealthWarning",
@@ -286,6 +284,98 @@ function FC:SetCooldownSlotCount(num)
     if FC.UpdateCooldowns then FC:UpdateCooldowns() end
     if FC.ConfigWindow and FC.ConfigWindow.Refresh then FC.ConfigWindow:Refresh() end
     if FC.ApplyConfig then FC:ApplyConfig() end
+end
+
+-- ============================================================================
+-- Dual Spec: one ability bar per talent spec
+-- charData.cooldownSlots / cooldownSwapSlots always hold the ACTIVE spec's bar;
+-- the other spec's bar is parked in charData.specBars[specIndex].
+-- ============================================================================
+
+-- Active talent spec: 1 = primary, 2 = secondary, nil if the game can't say yet
+function FC:GetActiveSpecIndex()
+    local query = (C_SpecializationInfo and C_SpecializationInfo.GetActiveSpecGroup) or GetActiveTalentGroup
+    if not query then return nil end
+    local ok, index = pcall(query)
+    if ok and type(index) == "number" and index >= 1 then
+        return index
+    end
+    return nil
+end
+
+-- Puts the active spec's bar in place. Returns true if the bar changed.
+function FC:SyncSpecBar(announce)
+    local charData = FC:GetCharData()
+    if not charData or charData == FC.tempCharData then return false end
+
+    local spec = FC:GetActiveSpecIndex()
+    if not spec or spec == charData.activeSpecBar then return false end
+
+    -- First run: the existing bar belongs to the spec that is active now
+    if not charData.activeSpecBar then
+        charData.activeSpecBar = spec
+        return false
+    end
+
+    if FC.HideFlyout then pcall(FC.HideFlyout, FC) end
+
+    charData.specBars = charData.specBars or {}
+    charData.specBars[charData.activeSpecBar] = {
+        cooldownSlots = charData.cooldownSlots or {},
+        cooldownSwapSlots = charData.cooldownSwapSlots or {},
+    }
+
+    local bar = charData.specBars[spec] or {}
+    charData.specBars[spec] = nil
+    charData.cooldownSlots = bar.cooldownSlots or {}
+    charData.cooldownSwapSlots = bar.cooldownSwapSlots or {}
+    charData.activeSpecBar = spec
+    charData.cooldownDefaultsPopulated = true -- a new spec starts empty, not with class defaults
+
+    -- Refresh the shared references
+    FC:GetCooldownSlots()
+    FC:GetCooldownSwapSlots()
+
+    -- Action bar positions saved with this bar may be out of date
+    local hasAny = false
+    for _, slot in pairs(charData.cooldownSlots) do
+        if type(slot) == "table" then
+            slot.actionSlot = nil
+            slot.noRange = nil
+            hasAny = true
+        end
+    end
+
+    -- Forget the previous spec's timers so its cooldowns don't flash as "ready"
+    if FC.CooldownBar and FC.CooldownBar.slots then
+        for _, btn in pairs(FC.CooldownBar.slots) do
+            btn.wasOnCooldown = nil
+            btn.lastCooldownDuration = nil
+            btn.nativeKind = nil
+            btn.lastCdStart = nil
+            btn.lastCdDur = nil
+            btn.lastCdText = nil
+            btn.visualState = nil
+        end
+    end
+    FC.needsCooldownRefresh = true
+
+    if FC.SanitizeCooldownSlots then pcall(FC.SanitizeCooldownSlots, FC) end
+    if FC.UpdateCooldowns then FC:UpdateCooldowns() end
+    if FC.UpdateCooldownIndicators then FC:UpdateCooldownIndicators() end
+    if FC.ConfigWindow and FC.ConfigWindow.Refresh and FC.ConfigWindow:IsShown() then
+        pcall(FC.ConfigWindow.Refresh, FC.ConfigWindow)
+    end
+
+    if announce then
+        local specName = (spec == 1 and "Primary") or (spec == 2 and "Secondary") or ("#" .. spec)
+        if hasAny then
+            print(string.format("|cff00ccff[ForeverClasses]|r |cff00ff00%s|r spec ability bar loaded.", specName))
+        else
+            print(string.format("|cff00ccff[ForeverClasses]|r |cff00ff00%s|r spec ability bar is empty. Drag abilities onto it and they will be remembered for this spec.", specName))
+        end
+    end
+    return true
 end
 
 function FC:LoadCharacterCooldowns()
@@ -386,9 +476,6 @@ function FC:InitDB()
     if ForeverClassesDB.showTotems == nil then
         ForeverClassesDB.showTotems = true
     end
-    if ForeverClassesDB.showAbsorbs == nil then
-        ForeverClassesDB.showAbsorbs = true
-    end
     if ForeverClassesDB.cachedTotemDurations == nil then
         ForeverClassesDB.cachedTotemDurations = {}
     end
@@ -485,41 +572,13 @@ local function ApplyWHITE8X8Backdrop(frame, bgR, bgG, bgB, bgA, edgeR, edgeG, ed
     frame:SetBackdropBorderColor(edgeR or 0.18, edgeG or 0.20, edgeB or 0.26, edgeA or 0.8)
 end
 
--- Backward-compatible checkbox helper
-local function CreateCheckbox(parent, labelText, getFunc, setFunc, settingKey)
-    local cb = CreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
-    cb:SetSize(22, 22)
-
-    cb.text = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    cb.text:SetPoint("LEFT", cb, "RIGHT", 6, 0)
-    cb.text:SetText(labelText)
-
-    cb:SetScript("OnClick", function(self)
-        local isChecked = self:GetChecked() and true or false
-        PlaySound((SOUNDKIT and SOUNDKIT.IG_MAINOPTION_CHECKBOX_ON) or 856)
-        setFunc(isChecked)
-        if settingKey and FC.SaveCharSetting then
-            FC:SaveCharSetting(settingKey, isChecked)
-        end
-        if FC.ApplyConfig then FC:ApplyConfig() end
-    end)
-
-    cb.UpdateValue = function(self)
-        self:SetChecked(getFunc() and true or false)
-    end
-    cb:UpdateValue()
-
-    return cb
-end
-
 function FC:CreateConfigWindow()
     if FC.ConfigWindow then return FC.ConfigWindow end
 
-    local _, playerClass = UnitClass("player")
+    local className, playerClass = UnitClass("player")
     playerClass = playerClass or "WARRIOR"
     local hasClassSupport = HasClassSupport(playerClass)
 
-    -- Main Window Shell (Modern Midnight Obsidian Dashboard: 640x620)
     local f = CreateFrame("Frame", "ForeverClassesConfigFrame", UIParent, BackdropTemplateString)
     f:SetSize(640, 620)
     f:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
@@ -530,9 +589,7 @@ function FC:CreateConfigWindow()
     f:SetScript("OnDragStart", f.StartMoving)
     f:SetScript("OnDragStop", f.StopMovingOrSizing)
     f:SetClampedToScreen(true)
-
-    -- Obsidian Deep Background with subtle Gold Trim Border
-    ApplyWHITE8X8Backdrop(f, 0.045, 0.048, 0.063, 0.98, 0.78, 0.61, 0.24, 0.35, 1)
+    ApplyWHITE8X8Backdrop(f, 0.055, 0.063, 0.082, 0.98, 0.17, 0.19, 0.22, 1, 1)
 
     table.insert(UISpecialFrames, "ForeverClassesConfigFrame")
 
@@ -540,15 +597,14 @@ function FC:CreateConfigWindow()
     -- Window Header
     -- ========================================================================
     local header = CreateFrame("Frame", nil, f)
-    header:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -10)
-    header:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, -10)
+    header:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -8)
+    header:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, -8)
     header:SetHeight(32)
 
-    -- Emblem Icon (Player Class Crest or FC Monogram)
     local emblem = header:CreateTexture(nil, "ARTWORK")
-    emblem:SetSize(26, 26)
+    emblem:SetSize(22, 22)
     emblem:SetPoint("LEFT", header, "LEFT", 0, 0)
-    local coords = CLASS_ICON_TCOORDS and playerClass and CLASS_ICON_TCOORDS[playerClass]
+    local coords = CLASS_ICON_TCOORDS and CLASS_ICON_TCOORDS[playerClass]
     if coords then
         emblem:SetTexture("Interface\\GLUES\\CHARACTERCREATE\\UI-CHARACTERCREATE-CLASSES")
         emblem:SetTexCoord(coords[1], coords[2], coords[3], coords[4])
@@ -558,12 +614,13 @@ function FC:CreateConfigWindow()
     end
 
     local titleText = header:CreateFontString(nil, "OVERLAY", "GameFontHighlightMedium")
-    titleText:SetPoint("LEFT", emblem, "RIGHT", 10, 5)
-    titleText:SetText("|cff00ccffForeverClasses|r |cffffaa00(Beta)|r Settings")
+    titleText:SetPoint("LEFT", emblem, "RIGHT", 10, 0)
+    titleText:SetText("ForeverClasses")
 
-    local subtitleText = header:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    subtitleText:SetPoint("LEFT", emblem, "RIGHT", 10, -8)
-    subtitleText:SetText("Next-Gen Modern Midnight 12.0 Settings Interface")
+    local getMetadata = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
+    local versionText = header:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    versionText:SetPoint("LEFT", titleText, "RIGHT", 8, -1)
+    versionText:SetText("v" .. ((getMetadata and getMetadata("ForeverClasses", "Version")) or "1.0.4"))
 
     -- Close Button
     local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
@@ -579,8 +636,8 @@ function FC:CreateConfigWindow()
     local previewSandbox = CreateFrame("Frame", nil, f, BackdropTemplateString)
     previewSandbox:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -46)
     previewSandbox:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, -46)
-    previewSandbox:SetHeight(138)
-    ApplyWHITE8X8Backdrop(previewSandbox, 0.032, 0.036, 0.048, 0.95, 0.12, 0.14, 0.18, 1.0, 1)
+    previewSandbox:SetHeight(150)
+    ApplyWHITE8X8Backdrop(previewSandbox, 0.032, 0.036, 0.048, 0.95, 0.10, 0.115, 0.145, 1.0, 1)
 
     -- Main HUD Cluster Center Anchor
     local hudCluster = CreateFrame("Frame", nil, previewSandbox)
@@ -608,6 +665,12 @@ function FC:CreateConfigWindow()
         slotNum:SetText(tostring(i))
         slotNum:SetTextColor(0.80, 0.85, 0.95, 1)
         slot.slotNum = slotNum
+
+        local slotIcon = slot:CreateTexture(nil, "ARTWORK")
+        slotIcon:SetPoint("TOPLEFT", slot, "TOPLEFT", 1, -1)
+        slotIcon:SetPoint("BOTTOMRIGHT", slot, "BOTTOMRIGHT", -1, 1)
+        slotIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        slot.icon = slotIcon
 
         previewSlotBtns[i] = slot
     end
@@ -660,46 +723,26 @@ function FC:CreateConfigWindow()
     previewSubBar:SetSize(240, 24)
     previewSubBar:SetPoint("TOP", previewPowerContainer, "BOTTOM", 0, -4)
 
-    -- Shaman Totem Bar Preview (Real Blizzard Icons & Totem Borders)
+    -- Shaman totems, drawn with the same code as the real totem bar
     local previewTotemBar = CreateFrame("Frame", nil, previewSubBar)
-    previewTotemBar:SetSize(220, 24)
-    previewTotemBar:SetPoint("CENTER", previewSubBar, "CENTER", 0, 0)
+    local totemStep = FC.TOTEM_ICON_SIZE + FC.TOTEM_ICON_GAP
+    previewTotemBar:SetSize((4 * totemStep) - FC.TOTEM_ICON_GAP, FC.TOTEM_ICON_SIZE)
+    previewTotemBar:SetPoint("TOP", previewSubBar, "TOP", 0, 0)
 
-    local TOTEM_PREVIEW_DATA = {
-        { name = "Earth", fileID = 136098, path = "Interface\\Icons\\Spell_Nature_EarthBindTotem", time = "14m", r = 0.55, g = 0.35, b = 0.17 },
-        { name = "Fire",  fileID = 135824, path = "Interface\\Icons\\Spell_Fire_SearingTotem",     time = "1m 45s", r = 1.0, g = 0.27, b = 0.0 },
-        { name = "Water", fileID = 136053, path = "Interface\\Icons\\Spell_Nature_ManaRegenTotem", time = "42s", r = 0.0, g = 0.75, b = 1.0 },
-        { name = "Air",   fileID = 136018, path = "Interface\\Icons\\Spell_Nature_Windfury",       time = "28s", r = 0.13, g = 0.70, b = 0.67 },
-    }
-
-    local previewTotemBtns = {}
-    for i, tData in ipairs(TOTEM_PREVIEW_DATA) do
-        local btn = CreateFrame("Frame", nil, previewTotemBar, BackdropTemplateString)
-        btn:SetSize(50, 22)
-        btn:SetPoint("LEFT", previewTotemBar, "LEFT", (i - 1) * 55, 0)
-        ApplyWHITE8X8Backdrop(btn, 0.08, 0.09, 0.12, 0.9, tData.r, tData.g, tData.b, 0.6, 1)
-
-        local dot = btn:CreateTexture(nil, "OVERLAY")
-        dot:SetSize(6, 6)
-        dot:SetPoint("LEFT", btn, "LEFT", 5, 0)
-        dot:SetTexture("Interface\\Buttons\\WHITE8X8")
-        dot:SetVertexColor(tData.r, tData.g, tData.b, 1)
-
-        local icon = btn:CreateTexture(nil, "ARTWORK")
-        icon:SetSize(14, 14)
-        icon:SetPoint("LEFT", dot, "RIGHT", 3, 0)
-        icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-        if not pcall(icon.SetTexture, icon, tData.fileID) or not icon:GetTexture() then
-            icon:SetTexture(tData.path)
-        end
-
-        local lbl = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        lbl:SetPoint("LEFT", icon, "RIGHT", 3, 0)
-        lbl:SetFont(STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", 8, "OUTLINE")
-        lbl:SetText(tData.time)
-        lbl:SetTextColor(1, 1, 1, 1)
-
-        previewTotemBtns[i] = btn
+    f.previewTotems = {}
+    for i, sample in ipairs({
+        { icon = 136098, timeLeft = 840 }, -- Earth
+        { icon = 135824, timeLeft = 105 }, -- Fire
+        { icon = 136053, timeLeft = 42 },  -- Water
+        { icon = 136018, timeLeft = 28 },  -- Air
+    }) do
+        local totem = CreateFrame("Frame", nil, previewTotemBar)
+        totem:SetSize(FC.TOTEM_ICON_SIZE, FC.TOTEM_ICON_SIZE)
+        totem:SetPoint("LEFT", previewTotemBar, "LEFT", (i - 1) * totemStep, 0)
+        FC:BuildTotemIcon(totem)
+        totem.icon:SetTexture(sample.icon)
+        totem.timeText:SetText(FC:FormatTotemTime(sample.timeLeft))
+        f.previewTotems[i] = totem
     end
 
     -- Rogue / Druid Combo Points Preview (Real Blizzard Atlases)
@@ -741,56 +784,56 @@ function FC:CreateConfigWindow()
     end
 
     -- Rogue Poison Badges Preview (Flanking Combo Points in Concept 1)
-    local previewPoisonMH = CreateFrame("Frame", nil, previewSubBar, BackdropTemplateString)
-    previewPoisonMH:SetSize(64, 22)
-    previewPoisonMH:SetPoint("LEFT", previewSubBar, "LEFT", 1, 0)
-    ApplyWHITE8X8Backdrop(previewPoisonMH, 0.08, 0.10, 0.14, 0.95, 0.0, 0.95, 0.6, 0.9, 1)
+    local function CreatePreviewPoison(side, sampleIcon, charges, secondsLeft)
+        local badge = CreateFrame("Frame", nil, previewSubBar)
+        badge:SetPoint("TOP" .. side, previewSubBar, "TOP" .. side, 0, 0)
+        FC:BuildPoisonBadge(badge, side)
+        FC:PaintPoisonBadge(badge, "ACTIVE", charges, secondsLeft)
+        badge.sampleIcon = sampleIcon
+        return badge
+    end
+    local previewPoisonMH = CreatePreviewPoison("LEFT", "Interface\\Icons\\Ability_Poisons", 100, 1440)
+    local previewPoisonOH = CreatePreviewPoison("RIGHT", "Interface\\Icons\\Ability_Rogue_DualWeild", 85, 1080)
 
-    local pGlyphMH = previewPoisonMH:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    pGlyphMH:SetPoint("LEFT", previewPoisonMH, "LEFT", 4, 0)
-    pGlyphMH:SetFont(STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", 8, "OUTLINE")
-    pGlyphMH:SetText("MH")
-    pGlyphMH:SetTextColor(0.70, 0.75, 0.85, 0.9)
+    -- Sample debuffs, docked to the right of the bars like the real ones
+    local previewDebuffs = CreateFrame("Frame", nil, hudCluster)
+    previewDebuffs:SetSize(52, 24)
+    previewDebuffs:SetPoint("TOPLEFT", previewHealthContainer, "TOPRIGHT", 9, -5)
+    for i, sample in ipairs({
+        { icon = "Interface\\Icons\\Spell_Shadow_CurseOfSargeras", r = 0.60, g = 0.00, b = 1.00 },
+        { icon = "Interface\\Icons\\Spell_Frost_FrostNova",       r = 0.20, g = 0.60, b = 1.00 },
+    }) do
+        local debuff = CreateFrame("Frame", nil, previewDebuffs, BackdropTemplateString)
+        debuff:SetSize(24, 24)
+        debuff:SetPoint("LEFT", previewDebuffs, "LEFT", (i - 1) * 28, 0)
+        ApplyWHITE8X8Backdrop(debuff, 0.08, 0.09, 0.12, 0.95, sample.r, sample.g, sample.b, 1, 1)
+        local icon = debuff:CreateTexture(nil, "ARTWORK")
+        icon:SetPoint("TOPLEFT", debuff, "TOPLEFT", 1, -1)
+        icon:SetPoint("BOTTOMRIGHT", debuff, "BOTTOMRIGHT", -1, 1)
+        icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        icon:SetTexture(sample.icon)
+    end
 
-    local pIconMH = previewPoisonMH:CreateTexture(nil, "ARTWORK")
-    pIconMH:SetSize(14, 14)
-    pIconMH:SetPoint("LEFT", pGlyphMH, "RIGHT", 3, 0)
-    pIconMH:SetTexture("Interface\\Icons\\Ability_Poisons")
-    pIconMH:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    -- Same sizes as the ability bar on the HUD
+    local function GetPreviewSlotSize(count)
+        if count >= 4 then return (240 - ((count - 1) * 2)) / count end
+        if count == 3 then return 54 end
+        if count == 2 then return 52 end
+        return 48
+    end
 
-    local pChargesMH = previewPoisonMH:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    pChargesMH:SetPoint("LEFT", pIconMH, "RIGHT", 3, 0)
-    pChargesMH:SetJustifyH("LEFT")
-    pChargesMH:SetFont(STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", 9, "OUTLINE")
-    pChargesMH:SetText("150")
-    pChargesMH:SetTextColor(0.0, 0.95, 0.60, 1.0)
-
-    local previewPoisonOH = CreateFrame("Frame", nil, previewSubBar, BackdropTemplateString)
-    previewPoisonOH:SetSize(64, 22)
-    previewPoisonOH:SetPoint("RIGHT", previewSubBar, "RIGHT", -1, 0)
-    ApplyWHITE8X8Backdrop(previewPoisonOH, 0.08, 0.10, 0.14, 0.95, 0.0, 0.95, 0.6, 0.9, 1)
-
-    local pGlyphOH = previewPoisonOH:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    pGlyphOH:SetPoint("LEFT", previewPoisonOH, "LEFT", 4, 0)
-    pGlyphOH:SetFont(STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", 8, "OUTLINE")
-    pGlyphOH:SetText("OH")
-    pGlyphOH:SetTextColor(0.70, 0.75, 0.85, 0.9)
-
-    local pIconOH = previewPoisonOH:CreateTexture(nil, "ARTWORK")
-    pIconOH:SetSize(14, 14)
-    pIconOH:SetPoint("LEFT", pGlyphOH, "RIGHT", 3, 0)
-    pIconOH:SetTexture("Interface\\Icons\\Ability_Rogue_DualWeild")
-    pIconOH:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-
-    local pChargesOH = previewPoisonOH:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    pChargesOH:SetPoint("LEFT", pIconOH, "RIGHT", 3, 0)
-    pChargesOH:SetJustifyH("LEFT")
-    pChargesOH:SetFont(STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", 9, "OUTLINE")
-    pChargesOH:SetText("135")
-    pChargesOH:SetTextColor(0.0, 0.95, 0.60, 1.0)
+    local function GetAbilityIcon(slotData)
+        if not slotData or not slotData.id then return nil end
+        if slotData.icon then return slotData.icon end
+        if slotData.type == "item" then
+            return C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(slotData.id)
+        end
+        return C_Spell and C_Spell.GetSpellTexture and C_Spell.GetSpellTexture(slotData.id)
+    end
 
     -- Preview Update Engine
     local function UpdateHUDPreview()
+        previewDebuffs:SetShown(ForeverClassesDB.showDebuffs and true or false)
         local isClassColor = ForeverClassesDB.classColorHealth and true or false
         local showHeals = ForeverClassesDB.showIncomingHeals and true or false
         local showTotems = ForeverClassesDB.showTotems and true or false
@@ -803,16 +846,18 @@ function FC:CreateConfigWindow()
 
         -- Dynamic Vertical Centering (Balancing the entire HUD stack in the preview sandbox)
         local hasSlots = (slotCount > 0)
-        local topHeight = hasSlots and 27 or 0
+        local slotSize = GetPreviewSlotSize(slotCount)
+        local topHeight = hasSlots and (slotSize + 3) or 0
         local hasSubBar = false
         local subBarH = 0
         local showPoisons = (ForeverClassesDB.showPoisonTracker ~= false)
         if playerClass == "SHAMAN" and showTotems then
             hasSubBar = true
-            subBarH = 26 -- 4px gap + 22px totem buttons
+            subBarH = 43 -- 4px gap + 26px totems + 13px time below
         elseif (playerClass == "ROGUE" or playerClass == "DRUID") and (showCP or (playerClass == "ROGUE" and showPoisons)) then
             hasSubBar = true
-            subBarH = 22 -- 4px gap + 18px combo pips / poison badges
+            -- 4px gap + 29px poison badges (icon + time line), or 18px combo pips
+            subBarH = (playerClass == "ROGUE" and showPoisons) and 33 or 22
         end
 
         local bottomHeight = 35 + (hasSubBar and subBarH or 0) -- 22 health + 1 gap + 12 power + subBar
@@ -822,42 +867,28 @@ function FC:CreateConfigWindow()
         previewHealthContainer:ClearAllPoints()
         previewHealthContainer:SetPoint("TOP", hudCluster, "CENTER", 0, healthTop)
 
-        -- 1. Slots Dock (Sleek 24px height, dynamically fitting across the 240px health bar)
+        -- 1. Ability slots, spanning the health bar like on the HUD
         if slotCount == 0 then
             previewSlotsDock:Hide()
         else
             previewSlotsDock:Show()
-            local availW = 240
             local gap = 2
-            local slotW = 32
-            if slotCount >= 4 then
-                local totalGap = (slotCount - 1) * gap
-                slotW = (availW - totalGap) / slotCount
-            elseif slotCount == 3 then
-                slotW = math.min(54, (availW - (2 * gap)) / 3)
-            elseif slotCount == 2 then
-                slotW = math.min(52, (availW - gap) / 2)
-            else
-                slotW = 48
-                gap = 0
-            end
-
-            local slotH = 24
-            local totalW = (slotCount * slotW) + ((slotCount - 1) * gap)
-            previewSlotsDock:SetSize(totalW, slotH)
+            previewSlotsDock:SetSize((slotCount * slotSize) + ((slotCount - 1) * gap), slotSize)
+            local abilities = FC:GetCooldownSlots()
 
             for i = 1, 7 do
                 local slot = previewSlotBtns[i]
                 if i <= slotCount then
-                    slot:SetSize(slotW, slotH)
+                    slot:SetSize(slotSize, slotSize)
                     slot:ClearAllPoints()
-                    slot:SetPoint("LEFT", previewSlotsDock, "LEFT", (i - 1) * (slotW + gap), 0)
+                    slot:SetPoint("LEFT", previewSlotsDock, "LEFT", (i - 1) * (slotSize + gap), 0)
                     slot:Show()
 
-                    slot.slotNum:SetFont(STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", 11, "OUTLINE")
-                    slot.slotNum:SetText(tostring(i))
-                    slot.slotNum:SetTextColor(0.80, 0.85, 0.95, 1.0)
-                    slot.slotNum:Show()
+                    -- The ability on the player's bar, or the slot number while it is empty
+                    local icon = GetAbilityIcon(abilities[i])
+                    slot.icon:SetTexture(icon)
+                    slot.icon:SetShown(icon ~= nil)
+                    slot.slotNum:SetText(icon and "" or tostring(i))
                 else
                     slot:Hide()
                 end
@@ -941,8 +972,11 @@ function FC:CreateConfigWindow()
         elseif playerClass == "ROGUE" then
             if showCP then previewCPBar:Show() else previewCPBar:Hide() end
             if showPoisons then
-                if previewPoisonMH then previewPoisonMH:Show() end
-                if previewPoisonOH then previewPoisonOH:Show() end
+                -- Show the poisons that are on the weapons now, or samples if there are none
+                previewPoisonMH.icon:SetTexture((FC.PoisonMH and FC.PoisonMH.poisonIcon) or previewPoisonMH.sampleIcon)
+                previewPoisonOH.icon:SetTexture((FC.PoisonOH and FC.PoisonOH.poisonIcon) or previewPoisonOH.sampleIcon)
+                previewPoisonMH:Show()
+                previewPoisonOH:Show()
             else
                 if previewPoisonMH then previewPoisonMH:Hide() end
                 if previewPoisonOH then previewPoisonOH:Hide() end
@@ -962,1145 +996,389 @@ function FC:CreateConfigWindow()
     end
 
     -- ========================================================================
-    -- BOTTOM SECTION: 2-Column Dashboard (Sidebar Tabs + Content Area)
+    -- Tabs (left) and settings pages (right)
     -- ========================================================================
+    local tabColumn = CreateFrame("Frame", nil, f)
+    tabColumn:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -210)
+    tabColumn:SetSize(140, 350)
 
-    -- Left Sidebar
-    local sidebar = CreateFrame("Frame", nil, f, BackdropTemplateString)
-    sidebar:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -192)
-    sidebar:SetSize(175, 380)
-    ApplyWHITE8X8Backdrop(sidebar, 0.040, 0.045, 0.055, 0.8, 0.12, 0.14, 0.18, 0.7, 1)
-
-    local sidebarTitle = sidebar:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    sidebarTitle:SetPoint("TOPLEFT", sidebar, "TOPLEFT", 12, -10)
-    sidebarTitle:SetText("|cff666666CONFIGURATION|r")
-
-    -- Right Content Area Container
     local contentArea = CreateFrame("Frame", nil, f)
-    contentArea:SetPoint("TOPLEFT", sidebar, "TOPRIGHT", 10, 0)
+    contentArea:SetPoint("TOPLEFT", tabColumn, "TOPRIGHT", 20, 0)
     contentArea:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -16, 48)
 
-    local contentPanels = {}
-    local tabButtons = {}
+    local pages, pageOrder = {}, {}
     local currentTab = "display"
 
-    -- Reusable Widget Constructors
-    local function CreateCard(parent, height, yOffset)
-        local card = CreateFrame("Frame", nil, parent, BackdropTemplateString)
-        card:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, yOffset or 0)
-        card:SetPoint("TOPRIGHT", parent, "TOPRIGHT", 0, yOffset or 0)
-        card:SetHeight(height)
-        ApplyWHITE8X8Backdrop(card, 0.08, 0.09, 0.12, 0.95, 0.18, 0.20, 0.26, 0.8, 1)
-        return card
+    -- Blue always means "on" or "selected"
+    local ON_R, ON_G, ON_B = 0.13, 0.53, 0.71
+
+    local function CreateFlatTexture(parent, layer, r, g, b, a)
+        local tex = parent:CreateTexture(nil, layer)
+        tex:SetTexture("Interface\\Buttons\\WHITE8X8")
+        tex:SetVertexColor(r, g, b, a or 1)
+        return tex
     end
 
-    local function CreateToggleSwitchCard(parent, titleText, descText, yOffset, getFunc, setFunc, settingKey, onChange)
-        local card = CreateCard(parent, 56, yOffset)
+    local function PlayClick()
+        PlaySound(SOUNDKIT.IG_MAINOPTION_CHECKBOX_ON or 856)
+    end
 
-        local sw = CreateFrame("Button", nil, card, BackdropTemplateString)
-        sw:SetSize(38, 20)
-        sw:SetPoint("RIGHT", card, "RIGHT", -12, 0)
-        ApplyWHITE8X8Backdrop(sw, 0.16, 0.18, 0.24, 1.0, 0.26, 0.30, 0.38, 1.0, 1)
+    local function SaveSetting(key, val)
+        ForeverClassesDB[key] = val
+        if FC.SaveCharSetting then FC:SaveCharSetting(key, val) end
+    end
 
-        local thumb = sw:CreateTexture(nil, "OVERLAY")
+    local function SelectTab(tabId)
+        currentTab = tabId
+        for id, page in pairs(pages) do
+            local selected = (id == tabId)
+            page:SetShown(selected)
+            page.tab.bg:SetShown(selected)
+            page.tab.mark:SetShown(selected)
+            if selected then
+                page.tab.label:SetTextColor(1, 1, 1, 1)
+            else
+                page.tab.label:SetTextColor(0.60, 0.63, 0.68, 1)
+            end
+        end
+    end
+
+    local function CreatePage(id, label, iconTexture, iconCoords)
+        local page = CreateFrame("Frame", nil, contentArea)
+        page:SetAllPoints(contentArea)
+        page:Hide()
+        page.rows = {}
+
+        -- Stacks the rows; rows that depend on a switched-off setting take no space
+        page.Refresh = function(self)
+            local y = 0
+            for _, row in ipairs(self.rows) do
+                local shown = not row.isAvailable or row.isAvailable()
+                row:SetShown(shown and true or false)
+                if shown then
+                    row:ClearAllPoints()
+                    row:SetPoint("TOPLEFT", self, "TOPLEFT", 0, -y)
+                    row:SetPoint("TOPRIGHT", self, "TOPRIGHT", 0, -y)
+                    y = y + row.rowHeight
+                end
+                if row.UpdateValue then row:UpdateValue() end
+            end
+        end
+
+        local tab = CreateFrame("Button", nil, tabColumn)
+        tab:SetSize(140, 34)
+        tab:SetPoint("TOPLEFT", tabColumn, "TOPLEFT", 0, -(#pageOrder * 36))
+        tab.bg = CreateFlatTexture(tab, "BACKGROUND", 0.10, 0.115, 0.145)
+        tab.bg:SetAllPoints(tab)
+        tab.mark = CreateFlatTexture(tab, "ARTWORK", ON_R, ON_G, ON_B)
+        tab.mark:SetPoint("TOPLEFT", tab, "TOPLEFT", 0, 0)
+        tab.mark:SetPoint("BOTTOMLEFT", tab, "BOTTOMLEFT", 0, 0)
+        tab.mark:SetWidth(2)
+        local hover = CreateFlatTexture(tab, "HIGHLIGHT", 1, 1, 1, 0.05)
+        hover:SetAllPoints(tab)
+
+        local icon = tab:CreateTexture(nil, "ARTWORK")
+        icon:SetSize(18, 18)
+        icon:SetPoint("LEFT", tab, "LEFT", 10, 0)
+        icon:SetTexture(iconTexture)
+        if iconCoords then
+            icon:SetTexCoord(iconCoords[1], iconCoords[2], iconCoords[3], iconCoords[4])
+        else
+            icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        end
+
+        tab.label = tab:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+        tab.label:SetPoint("LEFT", icon, "RIGHT", 10, 0)
+        tab.label:SetText(label)
+        tab:SetScript("OnClick", function()
+            PlaySound(SOUNDKIT.IG_MAINOPTION_TAB or 841)
+            SelectTab(id)
+        end)
+        page.tab = tab
+
+        pages[id] = page
+        table.insert(pageOrder, page)
+        return page
+    end
+
+    -- One setting: name and short description on the left, its control on the right
+    local function CreateRow(page, title, desc, isAvailable)
+        local row = CreateFrame("Frame", nil, page)
+        row.rowHeight = desc and 48 or 40
+        row:SetHeight(row.rowHeight)
+        row.isAvailable = isAvailable
+
+        row.title = row:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+        row.title:SetJustifyH("LEFT")
+        row.title:SetText(title)
+        if desc then
+            row.title:SetPoint("TOPLEFT", row, "TOPLEFT", 0, -9)
+            row.desc = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+            row.desc:SetPoint("TOPLEFT", row.title, "BOTTOMLEFT", 0, -3)
+            row.desc:SetJustifyH("LEFT")
+            row.desc:SetText(desc)
+        else
+            row.title:SetPoint("LEFT", row, "LEFT", 0, 0)
+        end
+
+        local divider = CreateFlatTexture(row, "BACKGROUND", 0.125, 0.14, 0.17)
+        divider:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 0, 0)
+        divider:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", 0, 0)
+        divider:SetHeight(1)
+
+        table.insert(page.rows, row)
+        return row
+    end
+
+    local function AddSwitch(page, title, desc, key, onChange, isAvailable)
+        local row = CreateRow(page, title, desc, isAvailable)
+        local sw = CreateFrame("Button", nil, row)
+        sw:SetSize(36, 20)
+        sw:SetPoint("RIGHT", row, "RIGHT", 0, 0)
+        local bg = CreateFlatTexture(sw, "BACKGROUND", 0.17, 0.19, 0.235)
+        bg:SetAllPoints(sw)
+        local thumb = CreateFlatTexture(sw, "ARTWORK", 1, 1, 1)
         thumb:SetSize(14, 14)
-        thumb:SetTexture("Interface\\Buttons\\WHITE8X8")
-        thumb:SetPoint("LEFT", sw, "LEFT", 3, 0)
-        sw.thumb = thumb
 
-        local title = card:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-        title:SetPoint("TOPLEFT", card, "TOPLEFT", 12, -9)
-        title:SetPoint("TOPRIGHT", card, "TOPRIGHT", -60, -9)
-        title:SetJustifyH("LEFT")
-        title:SetText(titleText)
-
-        local desc = card:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-        desc:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -3)
-        desc:SetPoint("TOPRIGHT", title, "BOTTOMRIGHT", 0, -3)
-        desc:SetWordWrap(true)
-        desc:SetJustifyH("LEFT")
-        desc:SetText(descText)
-
-        sw.UpdateValue = function(self)
-            local val = getFunc() and true or false
-            if val then
-                self:SetBackdropColor(0.0, 0.60, 0.85, 1.0)
-                self:SetBackdropBorderColor(0.0, 0.80, 1.0, 1.0)
-                thumb:ClearAllPoints()
-                thumb:SetPoint("RIGHT", self, "RIGHT", -3, 0)
+        row.UpdateValue = function()
+            local isOn = ForeverClassesDB[key] and true or false
+            sw.isOn = isOn
+            thumb:ClearAllPoints()
+            if isOn then
+                bg:SetVertexColor(ON_R, ON_G, ON_B, 1)
+                thumb:SetPoint("RIGHT", sw, "RIGHT", -3, 0)
                 thumb:SetVertexColor(1, 1, 1, 1)
             else
-                self:SetBackdropColor(0.16, 0.18, 0.24, 1.0)
-                self:SetBackdropBorderColor(0.26, 0.30, 0.38, 1.0)
-                thumb:ClearAllPoints()
-                thumb:SetPoint("LEFT", self, "LEFT", 3, 0)
-                thumb:SetVertexColor(0.65, 0.68, 0.75, 1)
+                bg:SetVertexColor(0.17, 0.19, 0.235, 1)
+                thumb:SetPoint("LEFT", sw, "LEFT", 3, 0)
+                thumb:SetVertexColor(0.60, 0.63, 0.68, 1)
             end
         end
-
-        sw:SetScript("OnClick", function(self)
-            local newVal = not (getFunc() and true or false)
-            PlaySound(newVal and (SOUNDKIT.IG_MAINOPTION_CHECKBOX_ON or 856) or (SOUNDKIT.IG_MAINOPTION_CHECKBOX_OFF or 857))
-            setFunc(newVal)
-            if settingKey and FC.SaveCharSetting then
-                FC:SaveCharSetting(settingKey, newVal)
-            end
-            self:UpdateValue()
+        sw:SetScript("OnClick", function()
+            PlayClick()
+            local val = not ForeverClassesDB[key]
+            SaveSetting(key, val)
+            if onChange then onChange(val) end
+            page:Refresh()
             UpdateHUDPreview()
-            if onChange then onChange(newVal) end
         end)
-
-        card.sw = sw
-        sw:UpdateValue()
-        return card
+        row.settingKey, row.control = key, sw
+        return row
     end
 
-    local function CreateSliderCard(parent, titleText, descText, yOffset, minVal, maxVal, step, getFunc, setFunc, formatFunc, settingKey, onChange)
-        local card = CreateCard(parent, 68, yOffset)
+    local function AddSlider(page, title, desc, key, minVal, maxVal, step, suffix, getFunc, setFunc, isAvailable)
+        local row = CreateRow(page, title, desc, isAvailable)
+        local readout = row:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+        readout:SetPoint("RIGHT", row, "RIGHT", 0, 0)
+        readout:SetWidth(36)
+        readout:SetJustifyH("RIGHT")
 
-        local readout = card:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-        readout:SetPoint("TOPRIGHT", card, "TOPRIGHT", -12, -8)
-
-        local title = card:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-        title:SetPoint("TOPLEFT", card, "TOPLEFT", 12, -8)
-        title:SetPoint("TOPRIGHT", readout, "TOPLEFT", -8, 0)
-        title:SetJustifyH("LEFT")
-        title:SetText(titleText)
-
-        local desc = card:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-        desc:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -2)
-        desc:SetPoint("TOPRIGHT", card, "TOPRIGHT", -12, -22)
-        desc:SetWordWrap(true)
-        desc:SetJustifyH("LEFT")
-        desc:SetText(descText)
-
-        local sliderName = "ForeverClassesCfgSlider_" .. tostring(settingKey or math.random(1000, 9999))
-        local slider = CreateFrame("Slider", sliderName, card, "OptionsSliderTemplate")
-        slider:SetPoint("BOTTOMLEFT", card, "BOTTOMLEFT", 12, 8)
-        slider:SetPoint("BOTTOMRIGHT", card, "BOTTOMRIGHT", -12, 8)
-        slider:SetHeight(14)
+        local slider = CreateFrame("Slider", nil, row)
+        slider:SetOrientation("HORIZONTAL")
+        slider:SetSize(140, 20)
+        slider:SetPoint("RIGHT", row, "RIGHT", -44, 0)
+        slider:EnableMouse(true)
+        slider:SetThumbTexture("Interface\\Buttons\\WHITE8X8")
+        local thumb = slider:GetThumbTexture()
+        thumb:SetSize(8, 16)
+        thumb:SetVertexColor(1, 1, 1, 1)
+        local track = CreateFlatTexture(slider, "BACKGROUND", 0.17, 0.19, 0.235)
+        track:SetPoint("LEFT", slider, "LEFT", 0, 0)
+        track:SetPoint("RIGHT", slider, "RIGHT", 0, 0)
+        track:SetHeight(4)
+        local fill = CreateFlatTexture(slider, "BORDER", ON_R, ON_G, ON_B)
+        fill:SetPoint("LEFT", slider, "LEFT", 0, 0)
+        fill:SetPoint("RIGHT", thumb, "CENTER", 0, 0)
+        fill:SetHeight(4)
         slider:SetMinMaxValues(minVal, maxVal)
-        slider:SetValueStep(step or 1)
+        slider:SetValueStep(step)
         slider:SetObeyStepOnDrag(true)
 
-        local low = _G[sliderName .. "Low"]
-        local high = _G[sliderName .. "High"]
-        local text = _G[sliderName .. "Text"]
-        if low then low:Hide() end
-        if high then high:Hide() end
-        if text then text:Hide() end
-
         local isUpdating = false
-        card.UpdateValue = function(self)
+        row.UpdateValue = function()
             isUpdating = true
-            local cur = getFunc() or minVal
+            local cur = getFunc()
             slider:SetValue(cur)
-            if formatFunc then
-                readout:SetText(formatFunc(cur))
-            else
-                readout:SetText(tostring(cur))
-            end
+            readout:SetText(cur .. suffix)
             isUpdating = false
         end
-
-        slider:SetScript("OnValueChanged", function(self, val)
-            val = math.floor(val + 0.5)
-            if formatFunc then
-                readout:SetText(formatFunc(val))
-            else
-                readout:SetText(tostring(val))
-            end
-            if not isUpdating then
-                setFunc(val)
-                if settingKey and FC.SaveCharSetting then
-                    FC:SaveCharSetting(settingKey, val)
-                end
-                UpdateHUDPreview()
-                if onChange then onChange(val) end
-            end
+        slider:SetScript("OnValueChanged", function(_, val)
+            if isUpdating then return end
+            val = minVal + math.floor((val - minVal) / step + 0.5) * step
+            if val == getFunc() then return end
+            readout:SetText(val .. suffix)
+            setFunc(val)
+            UpdateHUDPreview()
         end)
-
-        card.slider = slider
-        card:UpdateValue()
-        return card
+        row.settingKey, row.control = key, slider
+        return row
     end
 
-    -- Tab Switch Engine
-    local function SelectTab(tabId)
-        if tabId == "class" and not hasClassSupport then
-            return
-        end
-
-        currentTab = tabId
-        PlaySound(SOUNDKIT.IG_MAINOPTION_TAB or 841)
-
-        for id, panel in pairs(contentPanels) do
-            if id == tabId then
-                panel:Show()
-            else
-                panel:Hide()
-            end
-        end
-
-        for id, btn in pairs(tabButtons) do
-            if id == tabId then
-                btn:SetBackdropColor(0.10, 0.12, 0.16, 0.95)
-                btn:SetBackdropBorderColor(0.78, 0.61, 0.24, 0.6)
-                btn.label:SetTextColor(0.0, 0.80, 1.0, 1.0)
-                if btn.icon then btn.icon:SetVertexColor(1, 1, 1, 1) end
-            else
-                local isDis = (id == "class" and not hasClassSupport)
-                if isDis then
-                    btn:SetBackdropColor(0.05, 0.05, 0.06, 0.4)
-                    btn:SetBackdropBorderColor(0.12, 0.14, 0.18, 0.4)
-                    btn.label:SetTextColor(0.35, 0.38, 0.45, 1.0)
-                    if btn.icon then btn.icon:SetVertexColor(0.35, 0.38, 0.45, 0.6) end
-                else
-                    btn:SetBackdropColor(0.05, 0.05, 0.06, 0.7)
-                    btn:SetBackdropBorderColor(0.12, 0.14, 0.18, 0.6)
-                    btn.label:SetTextColor(0.65, 0.68, 0.75, 1.0)
-                    if btn.icon then btn.icon:SetVertexColor(0.8, 0.8, 0.8, 1) end
-                end
-            end
-        end
-    end
-
-    -- Create 5 Sidebar Tabs (No Emojis - Real Blizzard Textures)
-    local TAB_DEFS = {
-        { id = "display",   label = "HUD & Appearance",     icon = "Interface\\Icons\\INV_Misc_Eye_01" },
-        { id = "abilities", label = "Abilities & Cooldowns", icon = "Interface\\Icons\\Spell_Holy_MagicalSentry" },
-        { id = "class",     label = "Class Support",        icon = "Interface\\Icons\\INV_Misc_Book_09" },
-        { id = "alerts",    label = "Alerts & Debuffs",     icon = "Interface\\Icons\\Spell_Shadow_Skull" },
-        { id = "position",  label = "Position & Movement",  icon = "Interface\\Icons\\Ability_Hunter_Pathfinding" },
-    }
-
-    for i, tDef in ipairs(TAB_DEFS) do
-        local btn = CreateFrame("Button", nil, sidebar, BackdropTemplateString)
-        btn:SetSize(155, 36)
-        btn:SetPoint("TOPLEFT", sidebar, "TOPLEFT", 10, -28 - ((i - 1) * 42))
-        btn.tabId = tDef.id
-
-        ApplyWHITE8X8Backdrop(btn, 0.05, 0.05, 0.06, 0.7, 0.12, 0.14, 0.18, 0.6, 1)
-
-        local icon = btn:CreateTexture(nil, "ARTWORK")
-        icon:SetSize(18, 18)
-        icon:SetPoint("LEFT", btn, "LEFT", 8, 0)
-        icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-
-        if tDef.id == "class" and coords then
-            icon:SetTexture("Interface\\GLUES\\CHARACTERCREATE\\UI-CHARACTERCREATE-CLASSES")
-            icon:SetTexCoord(coords[1], coords[2], coords[3], coords[4])
-        else
-            icon:SetTexture(tDef.icon)
-        end
-        btn.icon = icon
-
-        local label = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        label:SetPoint("LEFT", icon, "RIGHT", 8, 0)
-        label:SetText(tDef.label)
-        btn.label = label
-
-        -- Class Support Tab: Handle Unsupported Classes
-        if tDef.id == "class" and not hasClassSupport then
-            local badge = btn:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-            badge:SetPoint("RIGHT", btn, "RIGHT", -6, 0)
-            badge:SetText("|cff555555[N/A]|r")
-            btn.badge = badge
-
-            btn:SetAlpha(0.4)
-            btn:SetScript("OnEnter", function(self)
-                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-                GameTooltip:AddLine("|cffffd100Class Support|r", 1, 1, 1)
-                GameTooltip:AddLine("|cffffaa00Your class doesn't have special support yet|r", 1, 0.8, 0.2)
-                GameTooltip:AddLine("Your class utilizes the core universal ForeverClasses HUD engine without requiring dedicated sub-bars.", 0.7, 0.7, 0.7, true)
-                GameTooltip:Show()
-            end)
-            btn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    -- A row of buttons where one is selected
+    local function AddChoice(page, title, desc, key, default, choices, buttonWidth, onChange, isAvailable)
+        local row = CreateRow(page, title, desc, isAvailable)
+        row.buttons = {}
+        for i, choice in ipairs(choices) do
+            local btn = CreateFrame("Button", nil, row)
+            btn:SetSize(buttonWidth, 24)
+            btn:SetPoint("RIGHT", row, "RIGHT", -((#choices - i) * (buttonWidth + 2)), 0)
+            btn.bg = CreateFlatTexture(btn, "BACKGROUND", 0.10, 0.115, 0.145)
+            btn.bg:SetAllPoints(btn)
+            local hover = CreateFlatTexture(btn, "HIGHLIGHT", 1, 1, 1, 0.08)
+            hover:SetAllPoints(btn)
+            btn.label = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            btn.label:SetPoint("CENTER", btn, "CENTER", 0, 0)
+            btn.label:SetText(choice.label)
             btn:SetScript("OnClick", function()
-                PlaySound(SOUNDKIT.IG_MAINOPTION_CHECKBOX_OFF or 857)
+                PlayClick()
+                ForeverClassesDB[key] = choice.id
+                if onChange then onChange(choice.id) end
+                if FC.ApplyConfig then FC:ApplyConfig() end
+                page:Refresh()
+                UpdateHUDPreview()
             end)
-        else
-            btn:SetScript("OnEnter", function(self)
-                if self.tabId ~= currentTab then
-                    self:SetBackdropBorderColor(0.35, 0.40, 0.50, 0.8)
-                    self.label:SetTextColor(1, 1, 1, 1)
-                end
-            end)
-            btn:SetScript("OnLeave", function(self)
-                if self.tabId ~= currentTab then
-                    self:SetBackdropBorderColor(0.12, 0.14, 0.18, 0.6)
-                    self.label:SetTextColor(0.65, 0.68, 0.75, 1.0)
-                end
-            end)
-            btn:SetScript("OnClick", function(self)
-                SelectTab(self.tabId)
-            end)
+            row.buttons[choice.id] = btn
         end
+        row.UpdateValue = function()
+            local cur = ForeverClassesDB[key] or default
+            for id, btn in pairs(row.buttons) do
+                if id == cur then
+                    btn.bg:SetVertexColor(ON_R, ON_G, ON_B, 1)
+                    btn.label:SetTextColor(1, 1, 1, 1)
+                else
+                    btn.bg:SetVertexColor(0.10, 0.115, 0.145, 1)
+                    btn.label:SetTextColor(0.60, 0.63, 0.68, 1)
+                end
+            end
+        end
+        row.settingKey = key
+        return row
+    end
 
-        tabButtons[tDef.id] = btn
+    local function CreateSmallButton(parent, text, width, onClick)
+        local btn = CreateFrame("Button", nil, parent)
+        btn:SetSize(width, 26)
+        local bg = CreateFlatTexture(btn, "BACKGROUND", 0.137, 0.157, 0.20)
+        bg:SetAllPoints(btn)
+        local hover = CreateFlatTexture(btn, "HIGHLIGHT", 1, 1, 1, 0.08)
+        hover:SetAllPoints(btn)
+        local label = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        label:SetPoint("CENTER", btn, "CENTER", 0, 0)
+        label:SetText(text)
+        btn:SetScript("OnClick", onClick)
+        return btn
     end
 
     -- ========================================================================
-    -- PANEL 1: HUD & Appearance
+    -- Look
     -- ========================================================================
-    local panelDisplay = CreateFrame("Frame", nil, contentArea)
-    panelDisplay:SetAllPoints(contentArea)
-    contentPanels["display"] = panelDisplay
+    local pageLook = CreatePage("display", "Look", "Interface\\Icons\\INV_Misc_Eye_01")
 
-    local titleDisplay = panelDisplay:CreateFontString(nil, "OVERLAY", "GameFontHighlightMedium")
-    titleDisplay:SetPoint("TOPLEFT", panelDisplay, "TOPLEFT", 0, -2)
-    titleDisplay:SetText("HUD & Appearance")
-
-    local subDisplay = panelDisplay:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    subDisplay:SetPoint("TOPLEFT", titleDisplay, "BOTTOMLEFT", 0, -2)
-    subDisplay:SetPoint("RIGHT", panelDisplay, "RIGHT", -12, 0)
-    subDisplay:SetWordWrap(true)
-    subDisplay:SetJustifyH("LEFT")
-    subDisplay:SetText("Control visual colors, heal prediction, text formatting, and resting opacity.")
-
-    -- Option 1: Class-Colored Health Bar
-    local cardClassColor = CreateToggleSwitchCard(panelDisplay, "Class-Colored Health Bar",
-        "Tint health bar with your active class color instead of Emerald Green.", -40,
-        function() return ForeverClassesDB.classColorHealth end,
-        function(val)
-            ForeverClassesDB.classColorHealth = val
-            if FC.UpdateHealth then FC:UpdateHealth() end
-        end,
-        "classColorHealth"
-    )
-
-    -- Option 2: Upcoming Heals Prediction
-    local cardHeals = CreateToggleSwitchCard(panelDisplay, "Upcoming Heals Prediction",
-        "Visualizes incoming direct and HoT heals in real-time before they land.", -102,
-        function() return ForeverClassesDB.showIncomingHeals end,
-        function(val)
-            ForeverClassesDB.showIncomingHeals = val
-            if FC.UpdateHealth then FC:UpdateHealth() end
-        end,
-        "showIncomingHeals"
-    )
-
-    -- Option 3: Status Text Display Mode (Segmented Button Group)
-    local cardTextMode = CreateCard(panelDisplay, 62, -164)
-
-    local txtTitle = cardTextMode:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    txtTitle:SetPoint("TOPLEFT", cardTextMode, "TOPLEFT", 12, -8)
-    txtTitle:SetPoint("RIGHT", cardTextMode, "RIGHT", -12, 0)
-    txtTitle:SetJustifyH("LEFT")
-    txtTitle:SetText("Status Text Display Mode")
-
-    local textModes = {
+    AddSwitch(pageLook, "Class color on health bar", "Uses your class color instead of green", "classColorHealth",
+        function() if FC.UpdateHealth then FC:UpdateHealth() end end)
+    AddSwitch(pageLook, "Incoming heals", "Shows heals before they land", "showIncomingHeals",
+        function() if FC.UpdateHealth then FC:UpdateHealth() end end)
+    AddChoice(pageLook, "Bar text", nil, "textMode", "BOTH", {
         { id = "BOTH",    label = "Both" },
-        { id = "NUMERIC", label = "Numeric" },
+        { id = "NUMERIC", label = "Numbers" },
         { id = "PERCENT", label = "Percent" },
         { id = "SYNC",    label = "Sync" },
-        { id = "NONE",    label = "Hide" },
-    }
-    local textModeBtns = {}
-    for i, tm in ipairs(textModes) do
-        local btn = CreateFrame("Button", nil, cardTextMode, BackdropTemplateString)
-        btn:SetSize(76, 22)
-        btn:SetPoint("TOPLEFT", cardTextMode, "TOPLEFT", 12 + ((i - 1) * 81), -30)
-        btn.tmId = tm.id
-        ApplyWHITE8X8Backdrop(btn, 0.05, 0.06, 0.08, 0.8, 0.15, 0.17, 0.22, 0.8, 1)
-
-        local btnText = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        btnText:SetPoint("CENTER", btn, "CENTER", 0, 0)
-        btnText:SetText(tm.label)
-        btn.btnText = btnText
-
-        btn:SetScript("OnClick", function()
-            PlaySound(SOUNDKIT.IG_MAINOPTION_CHECKBOX_ON or 856)
-            ForeverClassesDB.textMode = tm.id
-            if FC.SaveCharSetting then FC:SaveCharSetting("textMode", tm.id) end
-            if FC.ApplyConfig then FC:ApplyConfig() end
-            cardTextMode:UpdateValue()
-            UpdateHUDPreview()
-        end)
-        textModeBtns[tm.id] = btn
-    end
-
-    cardTextMode.UpdateValue = function()
-        local cur = ForeverClassesDB.textMode or "BOTH"
-        for id, btn in pairs(textModeBtns) do
-            if id == cur then
-                btn:SetBackdropColor(0.0, 0.50, 0.70, 0.35)
-                btn:SetBackdropBorderColor(0.0, 0.80, 1.0, 0.9)
-                btn.btnText:SetTextColor(0.0, 0.80, 1.0, 1.0)
-            else
-                btn:SetBackdropColor(0.05, 0.06, 0.08, 0.8)
-                btn:SetBackdropBorderColor(0.15, 0.17, 0.22, 0.8)
-                btn.btnText:SetTextColor(0.65, 0.68, 0.75, 1.0)
-            end
-        end
-    end
-    cardTextMode:UpdateValue()
-
-    -- Option 4: Out-of-Combat Auto Fade (Slider 10-80%)
-    local cardFade = CreateSliderCard(panelDisplay, "Out-of-Combat Auto Fade",
-        "Dims HUD when at 100% health & mana with no target.", -232,
-        10, 80, 5,
-        function() return math.floor(((ForeverClassesDB.autoFadeAlpha) or 0.35) * 100) end,
+        { id = "NONE",    label = "Off" },
+    }, 58, function(val)
+        if FC.SaveCharSetting then FC:SaveCharSetting("textMode", val) end
+    end)
+    AddSwitch(pageLook, "Fade when resting", "Dims the HUD out of combat at full health with no target", "autoFade",
         function(val)
-            ForeverClassesDB.autoFadeAlpha = val / 100
-            ForeverClassesDB.autoFade = true
+            if not val and FC.Frame then FC.Frame:SetAlpha(1.0) end
+            if FC.RequestFadeCheck then FC:RequestFadeCheck() end
+        end)
+    AddSlider(pageLook, "Faded brightness", nil, "autoFadeAlpha", 10, 80, 5, "%",
+        function() return math.floor((ForeverClassesDB.autoFadeAlpha or 0.35) * 100 + 0.5) end,
+        function(val)
+            SaveSetting("autoFadeAlpha", val / 100)
             if FC.RequestFadeCheck then FC:RequestFadeCheck() end
         end,
-        function(val) return string.format("|cff00ccff%d%%|r", val) end,
-        "autoFadeAlpha"
-    )
-
-    -- Option 5: Permanent Core Shield Notice
-    local cardShieldNotice = CreateCard(panelDisplay, 72, -306)
-    local shieldNoticeTitle = cardShieldNotice:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    shieldNoticeTitle:SetPoint("TOPLEFT", cardShieldNotice, "TOPLEFT", 12, -8)
-    shieldNoticeTitle:SetText("|cffddddddNative Damage Absorption & Overshield Engine|r")
-
-    local shieldNoticeBadge = cardShieldNotice:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    shieldNoticeBadge:SetPoint("TOPRIGHT", cardShieldNotice, "TOPRIGHT", -12, -8)
-    shieldNoticeBadge:SetText("|cff00ff88Native Core|r")
-
-    shieldNoticeTitle:SetPoint("RIGHT", shieldNoticeBadge, "LEFT", -8, 0)
-    shieldNoticeTitle:SetJustifyH("LEFT")
-
-    local shieldNoticeDesc = cardShieldNotice:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    shieldNoticeDesc:SetPoint("TOPLEFT", shieldNoticeTitle, "BOTTOMLEFT", 0, -3)
-    shieldNoticeDesc:SetPoint("TOPRIGHT", cardShieldNotice, "TOPRIGHT", -12, -23)
-    shieldNoticeDesc:SetWordWrap(true)
-    shieldNoticeDesc:SetJustifyH("LEFT")
-    shieldNoticeDesc:SetText("Real-time shields (PW:S, Ice Barrier, Mana Shield) and dynamic overshield cyan glow are permanent core HUD features. Non-toggleable to ensure complete combat awareness.")
+        function() return ForeverClassesDB.autoFade end)
 
     -- ========================================================================
-    -- PANEL 2: Abilities & Cooldowns
+    -- Abilities
     -- ========================================================================
-    local panelAbilities = CreateFrame("Frame", nil, contentArea)
-    panelAbilities:SetAllPoints(contentArea)
-    panelAbilities:Hide()
-    contentPanels["abilities"] = panelAbilities
+    local pageAbilities = CreatePage("abilities", "Abilities", "Interface\\Icons\\Spell_Holy_MagicalSentry")
 
-    local titleAbilities = panelAbilities:CreateFontString(nil, "OVERLAY", "GameFontHighlightMedium")
-    titleAbilities:SetPoint("TOPLEFT", panelAbilities, "TOPLEFT", 0, -2)
-    titleAbilities:SetText("Ability & Cooldown Dock")
+    AddSlider(pageAbilities, "Ability slots", "0 turns the bar off", "cooldownSlotCount", 0, 7, 1, "",
+        function() return FC:GetCooldownSlotCount() end,
+        function(val) FC:SetCooldownSlotCount(val) end)
+    AddSwitch(pageAbilities, "Flash when ready", "Pulses when a cooldown ends", "cooldownPulse")
 
-    local subAbilities = panelAbilities:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    subAbilities:SetPoint("TOPLEFT", titleAbilities, "BOTTOMLEFT", 0, -2)
-    subAbilities:SetPoint("RIGHT", panelAbilities, "RIGHT", -12, 0)
-    subAbilities:SetWordWrap(true)
-    subAbilities:SetJustifyH("LEFT")
-    subAbilities:SetText("Configure ability dock slots (0 to 7) and flash pulse effects.")
+    -- ========================================================================
+    -- Class page (only for classes that have their own settings)
+    -- ========================================================================
+    if hasClassSupport then
+        local classTexture = coords and "Interface\\GLUES\\CHARACTERCREATE\\UI-CHARACTERCREATE-CLASSES" or "Interface\\Icons\\INV_Misc_Book_09"
+        local pageClass = CreatePage("class", className or "Class", classTexture, coords)
 
-    -- Option 1: Active Ability Slots Selector (0 to 7)
-    local cardSlots = CreateCard(panelAbilities, 96, -40)
-
-    local slotsReadout = cardSlots:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    slotsReadout:SetPoint("TOPRIGHT", cardSlots, "TOPRIGHT", -12, -8)
-
-    local slotsTitle = cardSlots:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    slotsTitle:SetPoint("TOPLEFT", cardSlots, "TOPLEFT", 12, -8)
-    slotsTitle:SetPoint("TOPRIGHT", slotsReadout, "TOPLEFT", -8, 0)
-    slotsTitle:SetJustifyH("LEFT")
-    slotsTitle:SetText("Active Ability Slots")
-
-    local slotsDesc = cardSlots:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    slotsDesc:SetPoint("TOPLEFT", slotsTitle, "BOTTOMLEFT", 0, -2)
-    slotsDesc:SetPoint("TOPRIGHT", cardSlots, "TOPRIGHT", -12, -22)
-    slotsDesc:SetWordWrap(true)
-    slotsDesc:SetJustifyH("LEFT")
-    slotsDesc:SetText("Number of spell/ability buttons docked directly above the health bar.")
-
-    local slotBtns = {}
-    local slotConfig = {
-        { num = 0, label = "0 Off", w = 48 },
-        { num = 1, label = "1",     w = 34 },
-        { num = 2, label = "2",     w = 34 },
-        { num = 3, label = "3",     w = 34 },
-        { num = 4, label = "4",     w = 34 },
-        { num = 5, label = "5",     w = 34 },
-        { num = 6, label = "6",     w = 34 },
-        { num = 7, label = "7",     w = 34 },
-    }
-    local curX = 12
-    for _, sc in ipairs(slotConfig) do
-        local btn = CreateFrame("Button", nil, cardSlots, BackdropTemplateString)
-        btn:SetSize(sc.w, 22)
-        btn:SetPoint("TOPLEFT", cardSlots, "TOPLEFT", curX, -38)
-        btn.slotNum = sc.num
-        ApplyWHITE8X8Backdrop(btn, 0.05, 0.06, 0.08, 0.8, 0.15, 0.17, 0.22, 0.8, 1)
-
-        local btnText = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        btnText:SetPoint("CENTER", btn, "CENTER", 0, 0)
-        btnText:SetText(sc.label)
-        btn.btnText = btnText
-
-        btn:SetScript("OnClick", function()
-            PlaySound(SOUNDKIT.IG_MAINOPTION_CHECKBOX_ON or 856)
-            FC:SetCooldownSlotCount(sc.num)
-            cardSlots:UpdateValue()
-            UpdateHUDPreview()
-        end)
-        slotBtns[sc.num] = btn
-        curX = curX + sc.w + 5
-    end
-
-    local slotsFootnote = cardSlots:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    slotsFootnote:SetPoint("TOPLEFT", cardSlots, "TOPLEFT", 12, -68)
-    slotsFootnote:SetPoint("TOPRIGHT", cardSlots, "TOPRIGHT", -12, -68)
-    slotsFootnote:SetWordWrap(true)
-    slotsFootnote:SetJustifyH("LEFT")
-    slotsFootnote:SetText("ForeverClasses supports exactly up to 7 slots spanning the 240px unit frame width.")
-
-    cardSlots.UpdateValue = function()
-        local cur = FC:GetCooldownSlotCount()
-        for num, btn in pairs(slotBtns) do
-            if num == cur then
-                btn:SetBackdropColor(0.0, 0.50, 0.70, 0.35)
-                btn:SetBackdropBorderColor(0.0, 0.80, 1.0, 0.9)
-                btn.btnText:SetTextColor(0.0, 0.80, 1.0, 1.0)
-            else
-                btn:SetBackdropColor(0.05, 0.06, 0.08, 0.8)
-                btn:SetBackdropBorderColor(0.15, 0.17, 0.22, 0.8)
-                btn.btnText:SetTextColor(0.65, 0.68, 0.75, 1.0)
-            end
-        end
-        if cur == 0 then
-            slotsReadout:SetText("|cffff44440 Off (Disabled)|r")
+        if playerClass == "SHAMAN" then
+            AddSwitch(pageClass, "Totem bar", "Your four totems and their time left, under the bars", "showTotems",
+                function() if FC.UpdateTotems then FC:UpdateTotems() end end)
         else
-            slotsReadout:SetText(string.format("|cff00ff88%d Active|r", cur))
+            AddSwitch(pageClass, "Combo points", "Shown under the bars in combat", "showComboPoints",
+                function() if FC.UpdateComboPoints then FC:UpdateComboPoints() end end)
         end
-    end
-    cardSlots:UpdateValue()
-
-    -- Option 2: Cooldown Ready Pulse
-    local cardPulse = CreateToggleSwitchCard(panelAbilities, "Cooldown Ready Pulse",
-        "Flash high-contrast starburst animation when an ability comes off cooldown.", -142,
-        function() return ForeverClassesDB.cooldownPulse ~= false end,
-        function(val) ForeverClassesDB.cooldownPulse = val end,
-        "cooldownPulse"
-    )
-
-    -- Option 3: Built-in Active Buff Overlay Notice
-    local cardBuffNotice = CreateCard(panelAbilities, 88, -204)
-    local buffIcon = cardBuffNotice:CreateTexture(nil, "ARTWORK")
-    buffIcon:SetSize(22, 22)
-    buffIcon:SetPoint("TOPLEFT", cardBuffNotice, "TOPLEFT", 12, -12)
-    buffIcon:SetTexture("Interface\\Icons\\Spell_Holy_MagicalSentry")
-    buffIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-
-    local buffNoticeText = cardBuffNotice:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    buffNoticeText:SetPoint("TOPLEFT", buffIcon, "TOPRIGHT", 10, 2)
-    buffNoticeText:SetPoint("TOPRIGHT", cardBuffNotice, "TOPRIGHT", -12, -10)
-    buffNoticeText:SetWordWrap(true)
-    buffNoticeText:SetJustifyH("LEFT")
-    buffNoticeText:SetText("|cffffd100Built-in Active Buff Overlay:|r When a tracked ability grants a self-buff (e.g. |cffffffffSprint, Blade Flurry, Ice Barrier, Lightning Shield|r), its button automatically illuminates with a radiant golden border and real-time countdown timer without requiring separate configuration.")
-
-    -- ========================================================================
-    -- PANEL 3: Class Support (Context-Sensitive to Active Class)
-    -- ========================================================================
-    local panelClass = CreateFrame("Frame", nil, contentArea)
-    panelClass:SetAllPoints(contentArea)
-    panelClass:Hide()
-    contentPanels["class"] = panelClass
-
-    local titleClass = panelClass:CreateFontString(nil, "OVERLAY", "GameFontHighlightMedium")
-    titleClass:SetPoint("TOPLEFT", panelClass, "TOPLEFT", 0, -2)
-    if playerClass == "SHAMAN" then
-        titleClass:SetText("Shaman Support Module")
-    elseif playerClass == "ROGUE" or playerClass == "DRUID" then
-        titleClass:SetText("Rogue & Feral Support Module")
-    else
-        titleClass:SetText("Class Support Module")
-    end
-
-    local subClass = panelClass:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    subClass:SetPoint("TOPLEFT", titleClass, "BOTTOMLEFT", 0, -2)
-    subClass:SetPoint("RIGHT", panelClass, "RIGHT", -12, 0)
-    subClass:SetWordWrap(true)
-    subClass:SetJustifyH("LEFT")
-    subClass:SetText("Context-sensitive mechanics and sub-bars tailored specifically for your active class.")
-
-    local cardClassEngine = nil
-    if playerClass == "SHAMAN" then
-        cardClassEngine = CreateCard(panelClass, 96, -40)
-        cardClassEngine:SetBackdropBorderColor(0.0, 0.44, 0.87, 0.6)
-
-        local ceHeader = cardClassEngine:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-        ceHeader:SetPoint("TOPLEFT", cardClassEngine, "TOPLEFT", 12, -10)
-        ceHeader:SetText("|cff0070DESHAMAN SUPPORT ENGINE|r")
-
-        local ceBadge = cardClassEngine:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-        ceBadge:SetPoint("TOPRIGHT", cardClassEngine, "TOPRIGHT", -12, -10)
-        ceBadge:SetText("|cff00ccffActive Class|r")
-
-        local ceDivider = cardClassEngine:CreateTexture(nil, "ARTWORK")
-        ceDivider:SetHeight(1)
-        ceDivider:SetPoint("TOPLEFT", cardClassEngine, "TOPLEFT", 12, -26)
-        ceDivider:SetPoint("TOPRIGHT", cardClassEngine, "TOPRIGHT", -12, -26)
-        ceDivider:SetTexture("Interface\\Buttons\\WHITE8X8")
-        ceDivider:SetVertexColor(0.2, 0.24, 0.32, 0.8)
-
-        local swTotem = CreateFrame("Button", nil, cardClassEngine, BackdropTemplateString)
-        swTotem:SetSize(38, 20)
-        swTotem:SetPoint("TOPRIGHT", cardClassEngine, "TOPRIGHT", -12, -34)
-        ApplyWHITE8X8Backdrop(swTotem, 0.16, 0.18, 0.24, 1.0, 0.26, 0.30, 0.38, 1.0, 1)
-
-        local thumbT = swTotem:CreateTexture(nil, "OVERLAY")
-        thumbT:SetSize(14, 14)
-        thumbT:SetTexture("Interface\\Buttons\\WHITE8X8")
-        swTotem.thumb = thumbT
-
-        local tTitle = cardClassEngine:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-        tTitle:SetPoint("TOPLEFT", ceDivider, "BOTTOMLEFT", 0, -10)
-        tTitle:SetPoint("TOPRIGHT", cardClassEngine, "TOPRIGHT", -60, -37)
-        tTitle:SetJustifyH("LEFT")
-        tTitle:SetText("Shaman Totem Bar")
-
-        local tDesc = cardClassEngine:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-        tDesc:SetPoint("TOPLEFT", tTitle, "BOTTOMLEFT", 0, -3)
-        tDesc:SetPoint("TOPRIGHT", tTitle, "BOTTOMRIGHT", 0, -3)
-        tDesc:SetWordWrap(true)
-        tDesc:SetJustifyH("LEFT")
-        tDesc:SetText("Docks 4 elemental slots (Earth, Fire, Water, Air) below the HUD with live expiration timers.")
-
-        swTotem.UpdateValue = function(self)
-            local val = ForeverClassesDB.showTotems and true or false
-            if val then
-                self:SetBackdropColor(0.0, 0.44, 0.87, 1.0)
-                self:SetBackdropBorderColor(0.0, 0.70, 1.0, 1.0)
-                thumbT:ClearAllPoints()
-                thumbT:SetPoint("RIGHT", self, "RIGHT", -3, 0)
-                thumbT:SetVertexColor(1, 1, 1, 1)
-            else
-                self:SetBackdropColor(0.16, 0.18, 0.24, 1.0)
-                self:SetBackdropBorderColor(0.26, 0.30, 0.38, 1.0)
-                thumbT:ClearAllPoints()
-                thumbT:SetPoint("LEFT", self, "LEFT", 3, 0)
-                thumbT:SetVertexColor(0.65, 0.68, 0.75, 1)
-            end
-        end
-
-        swTotem:SetScript("OnClick", function(self)
-            local newVal = not (ForeverClassesDB.showTotems and true or false)
-            PlaySound(newVal and (SOUNDKIT.IG_MAINOPTION_CHECKBOX_ON or 856) or (SOUNDKIT.IG_MAINOPTION_CHECKBOX_OFF or 857))
-            ForeverClassesDB.showTotems = newVal
-            if FC.SaveCharSetting then FC:SaveCharSetting("showTotems", newVal) end
-            if FC.UpdateTotems then FC:UpdateTotems() end
-            self:UpdateValue()
-            UpdateHUDPreview()
-        end)
-        cardClassEngine.sw = swTotem
-        swTotem:UpdateValue()
-
-    elseif playerClass == "ROGUE" or playerClass == "DRUID" then
-        cardClassEngine = CreateCard(panelClass, 96, -40)
-        cardClassEngine:SetBackdropBorderColor(1.0, 0.96, 0.41, 0.6)
-
-        local ceHeader = cardClassEngine:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-        ceHeader:SetPoint("TOPLEFT", cardClassEngine, "TOPLEFT", 12, -10)
-        ceHeader:SetText("|cfffff569ROGUE & FERAL SUPPORT ENGINE|r")
-
-        local ceBadge = cardClassEngine:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-        ceBadge:SetPoint("TOPRIGHT", cardClassEngine, "TOPRIGHT", -12, -10)
-        ceBadge:SetText("|cfffff569Active Class|r")
-
-        local ceDivider = cardClassEngine:CreateTexture(nil, "ARTWORK")
-        ceDivider:SetHeight(1)
-        ceDivider:SetPoint("TOPLEFT", cardClassEngine, "TOPLEFT", 12, -26)
-        ceDivider:SetPoint("TOPRIGHT", cardClassEngine, "TOPRIGHT", -12, -26)
-        ceDivider:SetTexture("Interface\\Buttons\\WHITE8X8")
-        ceDivider:SetVertexColor(0.2, 0.24, 0.32, 0.8)
-
-        local swCP = CreateFrame("Button", nil, cardClassEngine, BackdropTemplateString)
-        swCP:SetSize(38, 20)
-        swCP:SetPoint("TOPRIGHT", cardClassEngine, "TOPRIGHT", -12, -34)
-        ApplyWHITE8X8Backdrop(swCP, 0.16, 0.18, 0.24, 1.0, 0.26, 0.30, 0.38, 1.0, 1)
-
-        local thumbCP = swCP:CreateTexture(nil, "OVERLAY")
-        thumbCP:SetSize(14, 14)
-        thumbCP:SetTexture("Interface\\Buttons\\WHITE8X8")
-        swCP.thumb = thumbCP
-
-        local cTitle = cardClassEngine:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-        cTitle:SetPoint("TOPLEFT", ceDivider, "BOTTOMLEFT", 0, -10)
-        cTitle:SetPoint("TOPRIGHT", cardClassEngine, "TOPRIGHT", -60, -37)
-        cTitle:SetJustifyH("LEFT")
-        cTitle:SetText("Combo Points Bar")
-
-        local cDesc = cardClassEngine:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-        cDesc:SetPoint("TOPLEFT", cTitle, "BOTTOMLEFT", 0, -3)
-        cDesc:SetPoint("TOPRIGHT", cTitle, "BOTTOMRIGHT", 0, -3)
-        cDesc:SetWordWrap(true)
-        cDesc:SetJustifyH("LEFT")
-        cDesc:SetText("Renders 5 high-contrast combo point orbs directly beneath the power bar during combat.")
-
-        swCP.UpdateValue = function(self)
-            local val = ForeverClassesDB.showComboPoints and true or false
-            if val then
-                self:SetBackdropColor(0.85, 0.75, 0.10, 1.0)
-                self:SetBackdropBorderColor(1.0, 0.90, 0.20, 1.0)
-                thumbCP:ClearAllPoints()
-                thumbCP:SetPoint("RIGHT", self, "RIGHT", -3, 0)
-                thumbCP:SetVertexColor(1, 1, 1, 1)
-            else
-                self:SetBackdropColor(0.16, 0.18, 0.24, 1.0)
-                self:SetBackdropBorderColor(0.26, 0.30, 0.38, 1.0)
-                thumbCP:ClearAllPoints()
-                thumbCP:SetPoint("LEFT", self, "LEFT", 3, 0)
-                thumbCP:SetVertexColor(0.65, 0.68, 0.75, 1)
-            end
-        end
-
-        swCP:SetScript("OnClick", function(self)
-            local newVal = not (ForeverClassesDB.showComboPoints and true or false)
-            PlaySound(newVal and (SOUNDKIT.IG_MAINOPTION_CHECKBOX_ON or 856) or (SOUNDKIT.IG_MAINOPTION_CHECKBOX_OFF or 857))
-            ForeverClassesDB.showComboPoints = newVal
-            if FC.SaveCharSetting then FC:SaveCharSetting("showComboPoints", newVal) end
-            if FC.UpdateComboPoints then FC:UpdateComboPoints() end
-            self:UpdateValue()
-            UpdateHUDPreview()
-        end)
-        cardClassEngine.sw = swCP
-        swCP:UpdateValue()
 
         if playerClass == "ROGUE" then
-            local cardPoison = CreateCard(panelClass, 196, -146)
-            cardPoison:SetBackdropBorderColor(0.0, 0.95, 0.6, 0.6)
-
-            local pHeader = cardPoison:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-            pHeader:SetPoint("TOPLEFT", cardPoison, "TOPLEFT", 12, -10)
-            pHeader:SetText("|cff00ff96ROGUE POISON TRACKING DOCK|r")
-
-            local pBadge = cardPoison:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-            pBadge:SetPoint("TOPRIGHT", cardPoison, "TOPRIGHT", -12, -10)
-            pBadge:SetText("|cff00ff961-Click Quick-Apply|r")
-
-            local pDivider = cardPoison:CreateTexture(nil, "ARTWORK")
-            pDivider:SetHeight(1)
-            pDivider:SetPoint("TOPLEFT", cardPoison, "TOPLEFT", 12, -26)
-            pDivider:SetPoint("TOPRIGHT", cardPoison, "TOPRIGHT", -12, -26)
-            pDivider:SetTexture("Interface\\Buttons\\WHITE8X8")
-            pDivider:SetVertexColor(0.2, 0.24, 0.32, 0.8)
-
-            -- 1. Enable Poison Tracking Toggle
-            local swPoison = CreateFrame("Button", nil, cardPoison, BackdropTemplateString)
-            swPoison:SetSize(38, 20)
-            swPoison:SetPoint("TOPRIGHT", cardPoison, "TOPRIGHT", -12, -34)
-            ApplyWHITE8X8Backdrop(swPoison, 0.16, 0.18, 0.24, 1.0, 0.26, 0.30, 0.38, 1.0, 1)
-
-            local thumbPoison = swPoison:CreateTexture(nil, "OVERLAY")
-            thumbPoison:SetSize(14, 14)
-            thumbPoison:SetTexture("Interface\\Buttons\\WHITE8X8")
-            swPoison.thumb = thumbPoison
-
-            local pTitle = cardPoison:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-            pTitle:SetPoint("TOPLEFT", cardPoison, "TOPLEFT", 12, -36)
-            pTitle:SetPoint("TOPRIGHT", cardPoison, "TOPRIGHT", -60, -36)
-            pTitle:SetJustifyH("LEFT")
-            pTitle:SetText("Poison Tracking Dock")
-
-            local pDesc = cardPoison:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-            pDesc:SetPoint("TOPLEFT", pTitle, "BOTTOMLEFT", 0, -3)
-            pDesc:SetPoint("TOPRIGHT", pTitle, "BOTTOMRIGHT", 0, -3)
-            pDesc:SetWordWrap(true)
-            pDesc:SetJustifyH("LEFT")
-            pDesc:SetText("Docks Main-Hand and Off-Hand poison badges flanking combo points. Right-click any slot out of combat to open the 1-click Quick-Apply flyout.")
-
-            swPoison.UpdateValue = function(self)
-                local val = (ForeverClassesDB.showPoisonTracker ~= false)
-                if val then
-                    self:SetBackdropColor(0.0, 0.75, 0.50, 1.0)
-                    self:SetBackdropBorderColor(0.0, 0.95, 0.60, 1.0)
-                    thumbPoison:ClearAllPoints()
-                    thumbPoison:SetPoint("RIGHT", self, "RIGHT", -3, 0)
-                    thumbPoison:SetVertexColor(1, 1, 1, 1)
-                else
-                    self:SetBackdropColor(0.16, 0.18, 0.24, 1.0)
-                    self:SetBackdropBorderColor(0.26, 0.30, 0.38, 1.0)
-                    thumbPoison:ClearAllPoints()
-                    thumbPoison:SetPoint("LEFT", self, "LEFT", 3, 0)
-                    thumbPoison:SetVertexColor(0.65, 0.68, 0.75, 1)
-                end
-            end
-
-            swPoison:SetScript("OnClick", function(self)
-                local newVal = not (ForeverClassesDB.showPoisonTracker ~= false)
-                PlaySound(newVal and (SOUNDKIT.IG_MAINOPTION_CHECKBOX_ON or 856) or (SOUNDKIT.IG_MAINOPTION_CHECKBOX_OFF or 857))
-                ForeverClassesDB.showPoisonTracker = newVal
-                if FC.SaveCharSetting then FC:SaveCharSetting("showPoisonTracker", newVal) end
+            local function UpdatePoisons()
                 if FC.UpdatePoisonTracker then FC:UpdatePoisonTracker() end
-                self:UpdateValue()
-                UpdateHUDPreview()
-            end)
-
-            -- 2. Low Charges Audio Alert Toggle
-            local swSound = CreateFrame("Button", nil, cardPoison, BackdropTemplateString)
-            swSound:SetSize(38, 20)
-            swSound:SetPoint("TOPRIGHT", cardPoison, "TOPRIGHT", -12, -90)
-            ApplyWHITE8X8Backdrop(swSound, 0.16, 0.18, 0.24, 1.0, 0.26, 0.30, 0.38, 1.0, 1)
-
-            local thumbSound = swSound:CreateTexture(nil, "OVERLAY")
-            thumbSound:SetSize(14, 14)
-            thumbSound:SetTexture("Interface\\Buttons\\WHITE8X8")
-            swSound.thumb = thumbSound
-
-            local sTitle = cardPoison:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-            sTitle:SetPoint("TOPLEFT", cardPoison, "TOPLEFT", 12, -92)
-            sTitle:SetPoint("TOPRIGHT", cardPoison, "TOPRIGHT", -60, -92)
-            sTitle:SetJustifyH("LEFT")
-            sTitle:SetText("Low Charges Audio Alert")
-
-            local sDesc = cardPoison:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-            sDesc:SetPoint("TOPLEFT", sTitle, "BOTTOMLEFT", 0, -3)
-            sDesc:SetPoint("TOPRIGHT", sTitle, "BOTTOMRIGHT", 0, -3)
-            sDesc:SetWordWrap(true)
-            sDesc:SetJustifyH("LEFT")
-            sDesc:SetText("Plays a subtle warning chime when weapon poison drops to <= 15 charges.")
-
-            swSound.UpdateValue = function(self)
-                local val = (ForeverClassesDB.poisonSoundAlert ~= false)
-                if val then
-                    self:SetBackdropColor(0.0, 0.75, 0.50, 1.0)
-                    self:SetBackdropBorderColor(0.0, 0.95, 0.60, 1.0)
-                    thumbSound:ClearAllPoints()
-                    thumbSound:SetPoint("RIGHT", self, "RIGHT", -3, 0)
-                    thumbSound:SetVertexColor(1, 1, 1, 1)
-                else
-                    self:SetBackdropColor(0.16, 0.18, 0.24, 1.0)
-                    self:SetBackdropBorderColor(0.26, 0.30, 0.38, 1.0)
-                    thumbSound:ClearAllPoints()
-                    thumbSound:SetPoint("LEFT", self, "LEFT", 3, 0)
-                    thumbSound:SetVertexColor(0.65, 0.68, 0.75, 1)
-                end
             end
+            local function PoisonsOn() return ForeverClassesDB.showPoisonTracker end
 
-            swSound:SetScript("OnClick", function(self)
-                local newVal = not (ForeverClassesDB.poisonSoundAlert ~= false)
-                PlaySound(newVal and (SOUNDKIT.IG_MAINOPTION_CHECKBOX_ON or 856) or (SOUNDKIT.IG_MAINOPTION_CHECKBOX_OFF or 857))
-                ForeverClassesDB.poisonSoundAlert = newVal
-                if FC.SaveCharSetting then FC:SaveCharSetting("poisonSoundAlert", newVal) end
-                self:UpdateValue()
-            end)
-
-            -- 3. Missing Poison Reminders Toggle
-            local swRemind = CreateFrame("Button", nil, cardPoison, BackdropTemplateString)
-            swRemind:SetSize(38, 20)
-            swRemind:SetPoint("TOPRIGHT", cardPoison, "TOPRIGHT", -12, -138)
-            ApplyWHITE8X8Backdrop(swRemind, 0.16, 0.18, 0.24, 1.0, 0.26, 0.30, 0.38, 1.0, 1)
-
-            local thumbRemind = swRemind:CreateTexture(nil, "OVERLAY")
-            thumbRemind:SetSize(14, 14)
-            thumbRemind:SetTexture("Interface\\Buttons\\WHITE8X8")
-            swRemind.thumb = thumbRemind
-
-            local rTitle = cardPoison:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-            rTitle:SetPoint("TOPLEFT", cardPoison, "TOPLEFT", 12, -140)
-            rTitle:SetPoint("TOPRIGHT", cardPoison, "TOPRIGHT", -60, -140)
-            rTitle:SetJustifyH("LEFT")
-            rTitle:SetText("Missing Poison Reminders")
-
-            local rDesc = cardPoison:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-            rDesc:SetPoint("TOPLEFT", rTitle, "BOTTOMLEFT", 0, -3)
-            rDesc:SetPoint("TOPRIGHT", rTitle, "BOTTOMRIGHT", 0, -3)
-            rDesc:SetWordWrap(true)
-            rDesc:SetJustifyH("LEFT")
-            rDesc:SetText("Notifies you in chat on Ready Check or combat exit if a weapon is uncoated.")
-
-            swRemind.UpdateValue = function(self)
-                local val = (ForeverClassesDB.poisonReminders ~= false)
-                if val then
-                    self:SetBackdropColor(0.0, 0.75, 0.50, 1.0)
-                    self:SetBackdropBorderColor(0.0, 0.95, 0.60, 1.0)
-                    thumbRemind:ClearAllPoints()
-                    thumbRemind:SetPoint("RIGHT", self, "RIGHT", -3, 0)
-                    thumbRemind:SetVertexColor(1, 1, 1, 1)
-                else
-                    self:SetBackdropColor(0.16, 0.18, 0.24, 1.0)
-                    self:SetBackdropBorderColor(0.26, 0.30, 0.38, 1.0)
-                    thumbRemind:ClearAllPoints()
-                    thumbRemind:SetPoint("LEFT", self, "LEFT", 3, 0)
-                    thumbRemind:SetVertexColor(0.65, 0.68, 0.75, 1)
-                end
-            end
-
-            swRemind:SetScript("OnClick", function(self)
-                local newVal = not (ForeverClassesDB.poisonReminders ~= false)
-                PlaySound(newVal and (SOUNDKIT.IG_MAINOPTION_CHECKBOX_ON or 856) or (SOUNDKIT.IG_MAINOPTION_CHECKBOX_OFF or 857))
-                ForeverClassesDB.poisonReminders = newVal
-                if FC.SaveCharSetting then FC:SaveCharSetting("poisonReminders", newVal) end
-                self:UpdateValue()
-            end)
-
-            swPoison:UpdateValue()
-            swSound:UpdateValue()
-            swRemind:UpdateValue()
-            cardClassEngine.swPoison = swPoison
-            cardClassEngine.swSound = swSound
-            cardClassEngine.swRemind = swRemind
+            AddSwitch(pageClass, "Poisons", "Charges and time left. Right-click one to change it", "showPoisonTracker", UpdatePoisons)
+            AddSlider(pageClass, "Low poison warning", "Turns gold at this many charges", "poisonAlertThreshold", 5, 50, 1, "",
+                function() return ForeverClassesDB.poisonAlertThreshold or 15 end,
+                function(val)
+                    SaveSetting("poisonAlertThreshold", val)
+                    UpdatePoisons()
+                end, PoisonsOn)
+            AddSwitch(pageClass, "Low poison sound", "Plays once when a poison gets low", "poisonSoundAlert", nil, PoisonsOn)
+            AddSwitch(pageClass, "Missing poison reminder", "Chat message after combat and on ready check", "poisonReminders", nil, PoisonsOn)
         end
-    else
-        -- Unsupported Class Message Card
-        cardClassEngine = CreateCard(panelClass, 120, -40)
-        local unIcon = cardClassEngine:CreateTexture(nil, "ARTWORK")
-        unIcon:SetSize(28, 28)
-        unIcon:SetPoint("TOP", cardClassEngine, "TOP", 0, -14)
-        unIcon:SetTexture("Interface\\Icons\\INV_Misc_Book_09")
-        unIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-
-        local unTitle = cardClassEngine:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-        unTitle:SetPoint("TOP", unIcon, "BOTTOM", 0, -6)
-        unTitle:SetText("No Custom Class Modules Required")
-
-        local unDesc = cardClassEngine:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-        unDesc:SetPoint("TOP", unTitle, "BOTTOM", 0, -4)
-        unDesc:SetPoint("LEFT", cardClassEngine, "LEFT", 20, 0)
-        unDesc:SetPoint("RIGHT", cardClassEngine, "RIGHT", -20, 0)
-        unDesc:SetWordWrap(true)
-        unDesc:SetJustifyH("CENTER")
-        unDesc:SetText("Your class utilizes the core universal ForeverClasses HUD engine without requiring dedicated sub-bars. All core features (Resource Bars, Absorbs, Heals, and Ability Docks) are fully active.")
     end
 
     -- ========================================================================
-    -- PANEL 4: Alerts & Debuffs
+    -- Alerts
     -- ========================================================================
-    local panelAlerts = CreateFrame("Frame", nil, contentArea)
-    panelAlerts:SetAllPoints(contentArea)
-    panelAlerts:Hide()
-    contentPanels["alerts"] = panelAlerts
+    local pageAlerts = CreatePage("alerts", "Alerts", "Interface\\Icons\\Spell_Shadow_Skull")
 
-    local titleAlerts = panelAlerts:CreateFontString(nil, "OVERLAY", "GameFontHighlightMedium")
-    titleAlerts:SetPoint("TOPLEFT", panelAlerts, "TOPLEFT", 0, -2)
-    titleAlerts:SetText("Alerts & Debuffs")
-
-    local subAlerts = panelAlerts:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    subAlerts:SetPoint("TOPLEFT", titleAlerts, "BOTTOMLEFT", 0, -2)
-    subAlerts:SetPoint("RIGHT", panelAlerts, "RIGHT", -12, 0)
-    subAlerts:SetWordWrap(true)
-    subAlerts:SetJustifyH("LEFT")
-    subAlerts:SetText("Low health warnings and harmful combat debuffs.")
-
-    -- Option 1: Low Health Danger Pulse Slider (15-50%)
-    local cardLowHp = CreateSliderCard(panelAlerts, "Low Health Danger Pulse",
-        "Triggers red perimeter alert pulse and warning audio chime.", -40,
-        15, 50, 1,
+    AddSwitch(pageAlerts, "Low health warning", "Red pulse around the HUD", "lowHealthWarning",
+        function() if FC.ApplyConfig then FC:ApplyConfig() end end)
+    AddSlider(pageAlerts, "Warn below", nil, "lowHealthThreshold", 15, 50, 1, "%",
         function() return ForeverClassesDB.lowHealthThreshold or 33 end,
         function(val)
-            ForeverClassesDB.lowHealthThreshold = val
-            ForeverClassesDB.lowHealthWarning = true
-            if FC.SaveCharSetting then FC:SaveCharSetting("lowHealthWarning", true) end
+            SaveSetting("lowHealthThreshold", val)
             if FC.UpdateHealth then FC:UpdateHealth() end
         end,
-        function(val) return string.format("|cffff4444<= %d%% HP|r", val) end,
-        "lowHealthThreshold"
-    )
-
-    -- Option 2: Harmful Debuffs Tray Toggle
-    local cardDebuffs = CreateToggleSwitchCard(panelAlerts, "Harmful Debuffs Tray",
-        "Docked to the right of the HUD with Magic, Curse, Poison & Disease borders.", -114,
-        function() return ForeverClassesDB.showDebuffs end,
-        function(val)
-            ForeverClassesDB.showDebuffs = val
-            if FC.UpdateDebuffs then FC:UpdateDebuffs() end
-        end,
-        "showDebuffs"
-    )
+        function() return ForeverClassesDB.lowHealthWarning end)
+    AddSwitch(pageAlerts, "Debuffs on you", "Icons to the right of the HUD", "showDebuffs",
+        function() if FC.UpdateDebuffs then FC:UpdateDebuffs() end end)
 
     -- ========================================================================
-    -- PANEL 5: Position & Movement
+    -- Position
     -- ========================================================================
-    local panelPosition = CreateFrame("Frame", nil, contentArea)
-    panelPosition:SetAllPoints(contentArea)
-    panelPosition:Hide()
-    contentPanels["position"] = panelPosition
+    local pagePosition = CreatePage("position", "Position", "Interface\\Icons\\Ability_Hunter_Pathfinding")
 
-    local titlePosition = panelPosition:CreateFontString(nil, "OVERLAY", "GameFontHighlightMedium")
-    titlePosition:SetPoint("TOPLEFT", panelPosition, "TOPLEFT", 0, -2)
-    titlePosition:SetText("Position & Locking")
+    AddChoice(pagePosition, "Move the HUD", "Drag it with the left mouse button", "movementMode", "FREE", {
+        { id = "FREE",     label = "Free" },
+        { id = "MODIFIER", label = "Hold key" },
+        { id = "LOCKED",   label = "Locked" },
+    }, 70)
+    AddChoice(pagePosition, "Key to hold", nil, "modifierKey", "ALT", {
+        { id = "ALT",   label = "Alt" },
+        { id = "SHIFT", label = "Shift" },
+        { id = "CTRL",  label = "Ctrl" },
+    }, 70, nil, function() return ForeverClassesDB.movementMode == "MODIFIER" end)
 
-    local subPosition = panelPosition:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    subPosition:SetPoint("TOPLEFT", titlePosition, "BOTTOMLEFT", 0, -2)
-    subPosition:SetPoint("RIGHT", panelPosition, "RIGHT", -12, 0)
-    subPosition:SetWordWrap(true)
-    subPosition:SetJustifyH("LEFT")
-    subPosition:SetText("Lock your HUD or move it anywhere across your screen.")
-
-    -- Radio Options for Movement
-    local moveCards = {}
-
-    local function CreateRadioCard(parent, titleText, descText, yOffset, modeKey)
-        local card = CreateFrame("Button", nil, parent, BackdropTemplateString)
-        card:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, yOffset)
-        card:SetPoint("TOPRIGHT", parent, "TOPRIGHT", 0, yOffset)
-        card:SetHeight(52)
-        ApplyWHITE8X8Backdrop(card, 0.08, 0.09, 0.12, 0.95, 0.18, 0.20, 0.26, 0.8, 1)
-
-        local radioCircle = CreateFrame("Frame", nil, card, BackdropTemplateString)
-        radioCircle:SetSize(16, 16)
-        radioCircle:SetPoint("RIGHT", card, "RIGHT", -14, 0)
-        ApplyWHITE8X8Backdrop(radioCircle, 0.05, 0.06, 0.08, 1.0, 0.28, 0.32, 0.40, 1.0, 1)
-
-        local dot = radioCircle:CreateTexture(nil, "OVERLAY")
-        dot:SetSize(8, 8)
-        dot:SetPoint("CENTER", radioCircle, "CENTER", 0, 0)
-        dot:SetTexture("Interface\\Buttons\\WHITE8X8")
-        dot:SetVertexColor(0.0, 0.80, 1.0, 1.0)
-        radioCircle.dot = dot
-
-        local title = card:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-        title:SetPoint("TOPLEFT", card, "TOPLEFT", 12, -8)
-        title:SetPoint("TOPRIGHT", card, "TOPRIGHT", -40, -8)
-        title:SetJustifyH("LEFT")
-        title:SetText(titleText)
-
-        local desc = card:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-        desc:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -2)
-        desc:SetPoint("TOPRIGHT", title, "BOTTOMRIGHT", 0, -2)
-        desc:SetWordWrap(true)
-        desc:SetJustifyH("LEFT")
-        desc:SetText(descText)
-
-        card.UpdateValue = function(self)
-            local isSel = (ForeverClassesDB.movementMode == modeKey)
-            if isSel then
-                card:SetBackdropColor(0.10, 0.12, 0.16, 0.95)
-                card:SetBackdropBorderColor(0.0, 0.65, 0.85, 0.7)
-                radioCircle:SetBackdropBorderColor(0.0, 0.80, 1.0, 1.0)
-                dot:Show()
-            else
-                card:SetBackdropColor(0.08, 0.09, 0.12, 0.95)
-                card:SetBackdropBorderColor(0.18, 0.20, 0.26, 0.8)
-                radioCircle:SetBackdropBorderColor(0.24, 0.28, 0.36, 1.0)
-                dot:Hide()
-            end
-        end
-
-        card:SetScript("OnClick", function()
-            PlaySound(SOUNDKIT.IG_MAINOPTION_CHECKBOX_ON or 856)
-            ForeverClassesDB.movementMode = modeKey
-            if FC.ApplyConfig then FC:ApplyConfig() end
-            f:Refresh()
-        end)
-
-        moveCards[modeKey] = card
-        return card
-    end
-
-    CreateRadioCard(panelPosition, "Free Move", "Left-click and drag anywhere on the bar to reposition.", -40, "FREE")
-
-    -- Hold Modifier Key Card (with embedded ALT/SHIFT/CTRL buttons)
-    local cardMod = CreateFrame("Frame", nil, panelPosition, BackdropTemplateString)
-    cardMod:SetPoint("TOPLEFT", panelPosition, "TOPLEFT", 0, -98)
-    cardMod:SetPoint("TOPRIGHT", panelPosition, "TOPRIGHT", 0, -98)
-    cardMod:SetHeight(74)
-    ApplyWHITE8X8Backdrop(cardMod, 0.08, 0.09, 0.12, 0.95, 0.18, 0.20, 0.26, 0.8, 1)
-
-    local modRadio = CreateFrame("Button", nil, cardMod, BackdropTemplateString)
-    modRadio:SetSize(16, 16)
-    modRadio:SetPoint("TOPRIGHT", cardMod, "TOPRIGHT", -14, -12)
-    ApplyWHITE8X8Backdrop(modRadio, 0.05, 0.06, 0.08, 1.0, 0.28, 0.32, 0.40, 1.0, 1)
-
-    local modDot = modRadio:CreateTexture(nil, "OVERLAY")
-    modDot:SetSize(8, 8)
-    modDot:SetPoint("CENTER", modRadio, "CENTER", 0, 0)
-    modDot:SetTexture("Interface\\Buttons\\WHITE8X8")
-    modDot:SetVertexColor(0.0, 0.80, 1.0, 1.0)
-
-    local modTitle = cardMod:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    modTitle:SetPoint("TOPLEFT", cardMod, "TOPLEFT", 12, -8)
-    modTitle:SetPoint("TOPRIGHT", cardMod, "TOPRIGHT", -40, -8)
-    modTitle:SetJustifyH("LEFT")
-    modTitle:SetText("Hold Modifier Key")
-
-    local modDesc = cardMod:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    modDesc:SetPoint("TOPLEFT", modTitle, "BOTTOMLEFT", 0, -2)
-    modDesc:SetPoint("TOPRIGHT", modTitle, "BOTTOMRIGHT", 0, -2)
-    modDesc:SetWordWrap(true)
-    modDesc:SetJustifyH("LEFT")
-    modDesc:SetText("Only drags when holding Alt, Shift, or Ctrl.")
-
-    local modClickArea = CreateFrame("Button", nil, cardMod)
-    modClickArea:SetPoint("TOPLEFT", cardMod, "TOPLEFT", 0, 0)
-    modClickArea:SetPoint("BOTTOMRIGHT", cardMod, "TOPRIGHT", 0, -32)
-    modClickArea:SetScript("OnClick", function()
-        PlaySound(SOUNDKIT.IG_MAINOPTION_CHECKBOX_ON or 856)
-        ForeverClassesDB.movementMode = "MODIFIER"
-        if FC.ApplyConfig then FC:ApplyConfig() end
-        f:Refresh()
-    end)
-
-    -- Keys: ALT / SHIFT / CTRL
-    local modKeyBtns = {}
-    local modKeys = { "ALT", "SHIFT", "CTRL" }
-    for i, k in ipairs(modKeys) do
-        local btn = CreateFrame("Button", nil, cardMod, BackdropTemplateString)
-        btn:SetSize(60, 20)
-        btn:SetPoint("TOPLEFT", cardMod, "TOPLEFT", 12 + ((i - 1) * 66), -46)
-        ApplyWHITE8X8Backdrop(btn, 0.05, 0.06, 0.08, 0.8, 0.15, 0.17, 0.22, 0.8, 1)
-
-        local btnText = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        btnText:SetPoint("CENTER", btn, "CENTER", 0, 0)
-        btnText:SetText(k)
-        btn.btnText = btnText
-
-        btn:SetScript("OnClick", function()
-            PlaySound(SOUNDKIT.IG_MAINOPTION_CHECKBOX_ON or 856)
-            ForeverClassesDB.movementMode = "MODIFIER"
-            ForeverClassesDB.modifierKey = k
-            if FC.ApplyConfig then FC:ApplyConfig() end
-            f:Refresh()
-        end)
-        modKeyBtns[k] = btn
-    end
-
-    cardMod.UpdateValue = function()
-        local isSel = (ForeverClassesDB.movementMode == "MODIFIER")
-        if isSel then
-            cardMod:SetBackdropColor(0.10, 0.12, 0.16, 0.95)
-            cardMod:SetBackdropBorderColor(0.0, 0.65, 0.85, 0.7)
-            modRadio:SetBackdropBorderColor(0.0, 0.80, 1.0, 1.0)
-            modDot:Show()
-        else
-            cardMod:SetBackdropColor(0.08, 0.09, 0.12, 0.95)
-            cardMod:SetBackdropBorderColor(0.18, 0.20, 0.26, 0.8)
-            modRadio:SetBackdropBorderColor(0.24, 0.28, 0.36, 1.0)
-            modDot:Hide()
-        end
-        local curKey = ForeverClassesDB.modifierKey or "ALT"
-        for k, btn in pairs(modKeyBtns) do
-            if isSel and k == curKey then
-                btn:SetBackdropColor(0.0, 0.50, 0.70, 0.35)
-                btn:SetBackdropBorderColor(0.0, 0.80, 1.0, 0.9)
-                btn.btnText:SetTextColor(0.0, 0.80, 1.0, 1.0)
-            else
-                btn:SetBackdropColor(0.05, 0.06, 0.08, 0.8)
-                btn:SetBackdropBorderColor(0.15, 0.17, 0.22, 0.8)
-                btn.btnText:SetTextColor(0.65, 0.68, 0.75, 1.0)
-            end
-        end
-    end
-    moveCards["MODIFIER"] = cardMod
-
-    CreateRadioCard(panelPosition, "Locked", "Completely locked in place, clicks pass through.", -178, "LOCKED")
-
-    -- Reset Position Button
-    local resetBtn = CreateFrame("Button", nil, panelPosition, BackdropTemplateString)
-    resetBtn:SetPoint("TOPLEFT", panelPosition, "TOPLEFT", 0, -236)
-    resetBtn:SetPoint("TOPRIGHT", panelPosition, "TOPRIGHT", 0, -236)
-    resetBtn:SetHeight(32)
-    ApplyWHITE8X8Backdrop(resetBtn, 0.25, 0.08, 0.08, 0.6, 0.65, 0.18, 0.18, 0.7, 1)
-
-    local resetText = resetBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    resetText:SetPoint("CENTER", resetBtn, "CENTER", 0, 0)
-    resetText:SetText("|cffff6666Reset Frame to Screen Center (X: 0, Y: -140)|r")
-
-    resetBtn:SetScript("OnEnter", function(self)
-        self:SetBackdropColor(0.35, 0.10, 0.10, 0.8)
-        self:SetBackdropBorderColor(0.85, 0.25, 0.25, 0.9)
-    end)
-    resetBtn:SetScript("OnLeave", function(self)
-        self:SetBackdropColor(0.25, 0.08, 0.08, 0.6)
-        self:SetBackdropBorderColor(0.65, 0.18, 0.18, 0.7)
-    end)
-    resetBtn:SetScript("OnClick", function()
-        PlaySound(SOUNDKIT.IG_MAINOPTION_OK or 856)
+    local rowReset = CreateRow(pagePosition, "Reset position", "Puts the HUD back in its default spot")
+    rowReset.control = CreateSmallButton(rowReset, "Reset", 70, function()
+        PlayClick()
         ForeverClassesDB.point = FC.Defaults.point
         ForeverClassesDB.relativePoint = FC.Defaults.relativePoint
         ForeverClassesDB.x = FC.Defaults.x
@@ -2108,9 +1386,10 @@ function FC:CreateConfigWindow()
         if FC.ApplyConfig then FC:ApplyConfig() end
         print("|cff00ccff[ForeverClasses]|r Position reset to center.")
     end)
+    rowReset.control:SetPoint("RIGHT", rowReset, "RIGHT", 0, 0)
 
     -- ========================================================================
-    -- Window Footer Action Bar
+    -- Footer
     -- ========================================================================
     local footer = CreateFrame("Frame", nil, f)
     footer:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16, 12)
@@ -2119,77 +1398,23 @@ function FC:CreateConfigWindow()
 
     local footerNote = footer:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     footerNote:SetPoint("LEFT", footer, "LEFT", 0, 0)
-    footerNote:SetText("Slash Commands: |cff00ccff/fc|r • Version 1.0.3")
+    footerNote:SetText("Changes save right away. Type /fc to open.")
 
-    -- Discard Button
-    local discardBtn = CreateFrame("Button", nil, footer, BackdropTemplateString)
-    discardBtn:SetSize(80, 24)
-    discardBtn:SetPoint("RIGHT", footer, "RIGHT", -124, 0)
-    ApplyWHITE8X8Backdrop(discardBtn, 0.14, 0.16, 0.20, 0.9, 0.25, 0.28, 0.35, 0.8, 1)
-
-    local discardText = discardBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    discardText:SetPoint("CENTER", discardBtn, "CENTER", 0, 0)
-    discardText:SetText("Discard")
-
-    discardBtn:SetScript("OnEnter", function(self)
-        self:SetBackdropColor(0.20, 0.22, 0.28, 1.0)
-    end)
-    discardBtn:SetScript("OnLeave", function(self)
-        self:SetBackdropColor(0.14, 0.16, 0.20, 0.9)
-    end)
-    discardBtn:SetScript("OnClick", function()
+    local closeFooterBtn = CreateSmallButton(footer, "Close", 80, function()
         PlaySound(SOUNDKIT.IG_MAINOPTION_CLOSE or 857)
         f:Hide()
     end)
+    closeFooterBtn:SetPoint("RIGHT", footer, "RIGHT", 0, 0)
 
-    -- Save & Apply Button
-    local saveBtn = CreateFrame("Button", nil, footer, BackdropTemplateString)
-    saveBtn:SetSize(114, 24)
-    saveBtn:SetPoint("RIGHT", footer, "RIGHT", 0, 0)
-    ApplyWHITE8X8Backdrop(saveBtn, 0.10, 0.55, 0.32, 1.0, 0.15, 0.75, 0.45, 1.0, 1)
-
-    local saveText = saveBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    saveText:SetPoint("CENTER", saveBtn, "CENTER", 0, 0)
-    saveText:SetText("Save & Apply")
-
-    saveBtn:SetScript("OnEnter", function(self)
-        self:SetBackdropColor(0.14, 0.65, 0.38, 1.0)
-    end)
-    saveBtn:SetScript("OnLeave", function(self)
-        self:SetBackdropColor(0.10, 0.55, 0.32, 1.0)
-    end)
-    saveBtn:SetScript("OnClick", function()
-        PlaySound(SOUNDKIT.IG_MAINOPTION_OK or 856)
-        if FC.SyncActiveCharSettings then pcall(FC.SyncActiveCharSettings, FC) end
-        if FC.ApplyConfig then FC:ApplyConfig() end
-        f:Hide()
-        print("|cff00ccff[ForeverClasses]|r Settings saved & applied.")
-    end)
+    f.pages = pages
+    f.SelectTab = function(_, id) SelectTab(id) end
 
     -- Master Refresh Method
     f.Refresh = function()
         UpdateHUDPreview()
-
-        if cardClassColor and cardClassColor.sw then cardClassColor.sw:UpdateValue() end
-        if cardHeals and cardHeals.sw then cardHeals.sw:UpdateValue() end
-        if cardTextMode then cardTextMode:UpdateValue() end
-        if cardFade then cardFade:UpdateValue() end
-
-        if cardSlots then cardSlots:UpdateValue() end
-        if cardPulse and cardPulse.sw then cardPulse.sw:UpdateValue() end
-
-        if cardClassEngine and cardClassEngine.sw then cardClassEngine.sw:UpdateValue() end
-        if cardClassEngine and cardClassEngine.swPoison then cardClassEngine.swPoison:UpdateValue() end
-        if cardClassEngine and cardClassEngine.swSound then cardClassEngine.swSound:UpdateValue() end
-        if cardClassEngine and cardClassEngine.swRemind then cardClassEngine.swRemind:UpdateValue() end
-
-        if cardLowHp then cardLowHp:UpdateValue() end
-        if cardDebuffs and cardDebuffs.sw then cardDebuffs.sw:UpdateValue() end
-
-        for _, card in pairs(moveCards) do
-            if card.UpdateValue then card:UpdateValue() end
+        for _, page in ipairs(pageOrder) do
+            page:Refresh()
         end
-
         SelectTab(currentTab)
     end
 
@@ -2328,7 +1553,7 @@ function FC:CreateMinimapButton()
     -- Tooltip
     btn:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-        GameTooltip:AddLine("|cff00ccffForeverClasses|r |cffffaa00(Beta-Test)|r", 1, 1, 1)
+        GameTooltip:AddLine("|cff00ccffForeverClasses|r", 1, 1, 1)
         GameTooltip:AddLine("|cff00ff00Left-Click:|r Open Settings Window", 0.9, 0.9, 0.9)
         local lockStatus = (ForeverClassesDB.movementMode == "LOCKED") and "Unlock frame" or "Lock frame"
         GameTooltip:AddLine("|cff00ff00Right-Click:|r " .. lockStatus, 0.9, 0.9, 0.9)
@@ -2787,9 +2012,18 @@ local function HandleSlashCommands(msg)
             print("  |cff888888To set manually: /fc snd <0-3> (e.g. /fc snd 3 for 3/3)|r")
         end
 
+    -- Switch between the game's own combat timers and the older estimates (/fc nativecd)
+    elseif cmd == "nativecd" then
+        ForeverClassesDB.nativeCooldowns = (ForeverClassesDB.nativeCooldowns == false)
+        FC.needsCooldownRefresh = true
+        if FC.UpdateCooldowns then FC:UpdateCooldowns() end
+        print("|cff00ccff[ForeverClasses]|r Game cooldown timers: " .. (ForeverClassesDB.nativeCooldowns and "|cff00ff00ON|r" or "|cffff5555OFF (estimates in combat)|r"))
+
     -- Cooldown Diagnostics (/fc cddebug)
     elseif cmd == "cddebug" or cmd == "cdsdebug" then
         print("|cff00ccff[ForeverClasses Cooldown Diagnostics]|r")
+        print(string.format("  Game timers: %s, in combat: %s", ForeverClassesDB.nativeCooldowns == false and "OFF" or "ON",
+            tostring((InCombatLockdown and InCombatLockdown()) and true or false)))
         local now = GetTime()
         for i = 1, (FC.MAX_COOLDOWN_SLOTS or 7) do
             local d = ForeverClassesDB.cooldownSlots and ForeverClassesDB.cooldownSlots[i]
@@ -3137,14 +2371,6 @@ local function HandleSlashCommands(msg)
             end)
         end
 
-    -- Absorb / Shield toggle (/fc absorb, /fc shield)
-    elseif cmd == "absorb" or cmd == "absorbs" or cmd == "shield" or cmd == "shields" then
-        ForeverClassesDB.showAbsorbs = not (ForeverClassesDB.showAbsorbs ~= false)
-        if FC.ConfigWindow and FC.ConfigWindow.Refresh then FC.ConfigWindow:Refresh() end
-        if FC.UpdateHealth then FC:UpdateHealth() end
-        local state = (ForeverClassesDB.showAbsorbs ~= false) and "|cff44ff44Enabled|r" or "|cffff4444Disabled|r"
-        print("|cff00ccff[ForeverClasses]|r Shield / Absorb Bar: " .. state)
-
     -- Absorb / Shield Diagnostics (/fc absorbdebug, /fc debugabsorb)
     elseif cmd == "absorbdebug" or cmd == "debugabsorb" then
         if FC.UpdateHealth then FC:UpdateHealth() end
@@ -3278,7 +2504,11 @@ local function HandleSlashCommands(msg)
 
     -- Shield & Combat Event Log Diagnostics (/fc log or /fc copylog)
     elseif cmd == "log" or cmd == "logs" or cmd == "copylog" or cmd == "debuglog" or cmd == "shieldlog" then
-        if FC.ShowLogDialog then
+        if arg1 == "on" or arg1 == "off" then
+            FC.shieldLogEnabled = (arg1 == "on")
+            if arg1 == "off" then FC.shieldLogChat = false end
+            print("|cff00ccff[ForeverClasses]|r Debug log: " .. (FC.shieldLogEnabled and "|cff00ff00ON|r until you reload or log out. Type |cff00ff00/fc log|r to read it." or "|cffff4444OFF|r"))
+        elseif FC.ShowLogDialog then
             FC:ShowLogDialog()
         else
             print("|cffff4444[ForeverClasses]|r Log dialog is not available.")
@@ -3286,6 +2516,7 @@ local function HandleSlashCommands(msg)
 
     elseif cmd == "logchat" then
         FC.shieldLogChat = not FC.shieldLogChat
+        if FC.shieldLogChat then FC.shieldLogEnabled = true end
         print("|cff00ccff[ForeverClasses]|r Live combat & cooldown debug logs to chat: " .. (FC.shieldLogChat and "|cff00ff00ENABLED|r" or "|cffff4444DISABLED|r"))
 
     elseif cmd == "clearlog" or cmd == "clearlogs" then
@@ -3323,14 +2554,15 @@ local function HandleSlashCommands(msg)
         print("  |cff00ff00/fc listcds|r - Show abilities assigned to slots 1-7")
         print("  |cff00ff00/fc cd <slot> <spell>|r - Assign ability to slot (e.g. /fc cd 1 Kick)")
         print("  |cff00ff00/fc clearcd <slot>|r - Clear slot 1-7 (or Shift-Right-Click on icon)")
+        print("  |cff00ff00/fc nativecd|r - Switch the game's own combat cooldown timers on/off")
         print("  |cff00ff00/fc cddebug|r (or |cff00ff00/fc-cddebug|r) - Diagnose live cooldown detection APIs")
         print("  |cff00ff00/fc ss [0-2]|r - Check or set Improved Stormstrike rank (Shaman)")
         print("  |cff00ff00/fc totems|r (or |cff00ff00/fc-totems|r) - Toggle Shaman totem bar below panel")
         print("  |cff00ff00/fc testtotem|r (or |cff00ff00/fc-testtotem|r) - Simulate 4 active totems for 10s")
-        print("  |cff00ff00/fc absorb|r (or |cff00ff00/fc-absorb|r) - Toggle shield / absorb bar on health bar")
         print("  |cff00ff00/fc testabsorb|r (or |cff00ff00/fc-testabsorb|r) - Simulate absorb shields & overshield glow")
         print("  |cff00ff00/fc absorbdebug|r (or |cff00ff00/fc-absorbdebug|r) - Diagnose live shield & absorb detection APIs")
         print("  |cff00ff00/fc log|r (or |cff00ff00/fc copylog|r) - Open combat, buffs & cooldown debug log window")
+        print("  |cff00ff00/fc log on|r (or |cff00ff00off|r) - Start or stop recording the debug log (off by default)")
         print("  |cff00ff00/fc logchat|r - Toggle printing combat & cooldown logs directly to chat")
         print("  |cff00ff00/fc clearlog|r - Clear all recorded debug logs")
         print("  |cff00ff00/fc heals|r (or |cff00ff00/fc-heals|r) - Toggle upcoming heals")
@@ -3713,12 +2945,6 @@ local HYPHEN_COMMANDS = {
     end,
     ["fc-testtotems"] = function()
         SlashCmdList["FOREVERCLASSES"]("testtotem")
-    end,
-    ["fc-absorb"] = function()
-        SlashCmdList["FOREVERCLASSES"]("absorb")
-    end,
-    ["fc-shield"] = function()
-        SlashCmdList["FOREVERCLASSES"]("absorb")
     end,
     ["fc-testabsorb"] = function()
         SlashCmdList["FOREVERCLASSES"]("testabsorb")

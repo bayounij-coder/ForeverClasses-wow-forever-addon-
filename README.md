@@ -1,10 +1,10 @@
-# ForeverClasses (Beta-Test)
+# ForeverClasses
 
 A lightweight, high-performance personal resource and ability tracking HUD built for **World of Warcraft: Forever** and modern WoW engine builds (10.0+ / 11.0 / 12.0 / Midnight / 1.60.1).
 
 > [!IMPORTANT]
-> **Beta Testing & Community Feedback Wanted:**
-> **ForeverClasses** is currently in active **Beta-Test**. While core mechanics and classes such as **Rogue**, **Warrior**, **Paladin**, and **Shaman** have been thoroughly refined, classes like **Mage**, **Hunter**, **Druid**, **Priest**, and **Warlock** are still in active testing and have not yet been comprehensively field-tested.
+> **Community Feedback Wanted:**
+> While core mechanics and classes such as **Rogue**, **Paladin**, and **Shaman** have been thoroughly refined, classes like **Warrior**, **Mage**, **Hunter**, **Druid**, **Priest**, and **Warlock** are still in active testing and have not yet been comprehensively field-tested.
 > 
 > We are actively looking for player feedback! If you play any of these classes, please report any bugs or suggestions regarding ability tracking, buff durations, or resource display to help us polish every class.
 
@@ -31,6 +31,7 @@ A lightweight, high-performance personal resource and ability tracking HUD built
 ### 3. Ability & Cooldown Management Bar
 - **Docked Directly Above Health Bar:** 7-slot customizable tray cleanly centered over your health bar (30×30px icons, 4px gaps, 234px width perfectly framing the 240px health bar).
 - **Drag & Drop Customization:** Open your Spellbook (`P`) or bag and drag any spell or item directly onto slots 1–7.
+- **Dual Spec Bars:** Each talent spec keeps its own abilities (and quick swap pools). Switching spec loads that spec's bar automatically; a new spec starts with an empty bar.
 - **Rich Visual States:**
   - **Ready:** Crisp full-color icon.
   - **On Cooldown:** Darkened icon + cooldown spiral sweep + numeric countdown (`24s`, `1.5m`).
@@ -41,13 +42,19 @@ A lightweight, high-performance personal resource and ability tracking HUD built
   - **Empty / Unassigned:** Displays slot number out of combat; automatically hidden during combat.
 - **Modern Engine First:** Fully compatible with modern `C_Spell`, `C_Item`, and `C_UnitAuras` APIs without taint.
 
+### 4. Rogue Poison Tracker
+- **Both Weapons at a Glance:** Two small slots under the bars show the poison on each weapon, the charges left, and a line that shrinks as time runs out.
+- **Low Poison Warning:** The slot turns gold when charges run low (you choose the limit, from 5 to 50) or when 2 minutes or less are left. An optional sound plays when charges run low.
+- **Quick Apply:** Right-click a slot out of combat to pick a poison from your bags.
+- **Missing Poison Reminder:** A chat message at login, after combat and on ready check if a weapon has no poison.
+
 ---
 
 ## Installation
 
 1. Copy the `ForeverClasses` folder into your WoW AddOns directory:
    ```text
-   World of Warcraft/_classic_beta_/Interface/AddOns/ForeverClasses
+   World of Warcraft/_forever_/Interface/AddOns/ForeverClasses
    ```
 2. Start the game or type `/reload` if already logged in.
 3. Ensure **ForeverClasses** is enabled in your AddOn list.
