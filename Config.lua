@@ -72,6 +72,8 @@ FC.Defaults = {
     poisonSoundAlert = true,   -- Sound alert on low poison charges
     poisonAutoHide = false,    -- Auto-hide poison badges when both weapons healthy
     poisonReminders = true,    -- Missing poison chat reminder on ready check / world enter
+    showWeaponEnchant = true,  -- Show the Shaman's weapon enchant below the bars
+    enchantReminders = true,   -- Chat reminder when the Shaman's weapon has no enchant
 }
 
 -- ============================================================================
@@ -229,6 +231,8 @@ FC.PER_CHAR_SETTINGS = {
     "poisonSoundAlert",
     "poisonAutoHide",
     "poisonReminders",
+    "showWeaponEnchant",
+    "enchantReminders",
 }
 
 function FC:SaveCharSetting(key, val)
@@ -484,6 +488,12 @@ function FC:InitDB()
     end
     if ForeverClassesDB.showTotems == nil then
         ForeverClassesDB.showTotems = true
+    end
+    if ForeverClassesDB.showWeaponEnchant == nil then
+        ForeverClassesDB.showWeaponEnchant = true
+    end
+    if ForeverClassesDB.enchantReminders == nil then
+        ForeverClassesDB.enchantReminders = true
     end
     if ForeverClassesDB.cachedTotemDurations == nil then
         ForeverClassesDB.cachedTotemDurations = {}
@@ -803,6 +813,8 @@ function FC:CreateConfigWindow()
     end
     local previewPoisonMH = CreatePreviewPoison("LEFT", "Interface\\Icons\\Ability_Poisons", 100, 1440)
     local previewPoisonOH = CreatePreviewPoison("RIGHT", "Interface\\Icons\\Ability_Rogue_DualWeild", 85, 1080)
+    local previewEnchant = CreatePreviewPoison("LEFT", "Interface\\Icons\\Spell_Nature_Cyclone", nil, 1440)
+    f.previewEnchant = previewEnchant
 
     -- Sample debuffs, docked to the right of the bars like the real ones
     local previewDebuffs = CreateFrame("Frame", nil, hudCluster)
@@ -902,6 +914,9 @@ function FC:CreateConfigWindow()
         if playerClass == "SHAMAN" and showTotems then
             hasSubBar = true
             subBarH = 43 -- 4px gap + 26px totems + 13px time below
+        elseif playerClass == "SHAMAN" and ForeverClassesDB.showWeaponEnchant ~= false then
+            hasSubBar = true
+            subBarH = 33 -- 4px gap + 29px weapon enchant (icon + time line)
         elseif (playerClass == "ROGUE" or playerClass == "DRUID") and (showCP or (playerClass == "ROGUE" and showPoisons)) then
             hasSubBar = true
             -- 4px gap + 29px poison badges (icon + time line), or 18px combo pips
@@ -1011,6 +1026,8 @@ function FC:CreateConfigWindow()
         end
 
         -- 6. Class Sub-Bars
+        previewEnchant.icon:SetTexture((FC.EnchantSlot and FC.EnchantSlot.poisonIcon) or previewEnchant.sampleIcon)
+        previewEnchant:SetShown(playerClass == "SHAMAN" and ForeverClassesDB.showWeaponEnchant ~= false)
         local showPoisons = (ForeverClassesDB.showPoisonTracker ~= false)
         if playerClass == "SHAMAN" and showTotems then
             previewTotemBar:Show()
@@ -1375,6 +1392,10 @@ function FC:CreateConfigWindow()
         if playerClass == "SHAMAN" then
             AddSwitch(pageClass, "Totem bar", "Your four totems and their time left, under the bars", "showTotems",
                 function() if FC.UpdateTotems then FC:UpdateTotems() end end)
+            AddSwitch(pageClass, "Weapon enchant", "Time left on your weapon. Right-click it to change the enchant", "showWeaponEnchant",
+                function() FC:UpdateEnchantTracker() end)
+            AddSwitch(pageClass, "Missing enchant reminder", "Chat message when your weapon has no enchant", "enchantReminders", nil,
+                function() return ForeverClassesDB.showWeaponEnchant end)
         else
             AddSwitch(pageClass, "Combo points", "Shown under the bars in combat", "showComboPoints",
                 function() if FC.UpdateComboPoints then FC:UpdateComboPoints() end end)

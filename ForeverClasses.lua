@@ -1689,6 +1689,41 @@ function FC:CreateHUD()
     FC.PoisonMH = poisonMH
     FC.PoisonOH = poisonOH
 
+    -- Shaman weapon enchant: one slot in the left corner, next to the totems
+    local enchantBar = CreateFrame("Frame", "ForeverClassesEnchantBar", frame)
+    enchantBar:SetSize(db.barWidth, 24)
+    enchantBar:SetPoint("TOPLEFT", powerBar, "BOTTOMLEFT", 0, -4)
+    enchantBar:SetFrameLevel(frame:GetFrameLevel() + 6)
+    enchantBar:Hide()
+    local enchantSlot = CreatePoisonSlot(enchantBar, 16, "Enchant", "LEFT", 0)
+    enchantSlot:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:ClearLines()
+        GameTooltip:AddLine("|cff00ccffForeverClasses|r - Weapon Enchant", 1, 1, 1)
+        if self.currentExp then
+            GameTooltip:AddLine("Active: |cffffffff" .. (self.poisonName or "Weapon enchant") .. "|r", 0, 1, 0.6)
+            GameTooltip:AddLine(string.format("Time remaining: |cffffd100%d min %02d sec|r", math.floor(self.currentExp / 60), self.currentExp % 60))
+        else
+            GameTooltip:AddLine("|cffff3333No enchant on your weapon|r")
+        end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("|cff00e5ffRight-Click:|r Choose an enchant", 0.8, 0.8, 0.8)
+        GameTooltip:Show()
+    end)
+    enchantSlot:SetScript("OnClick", function(self, button)
+        if button == "RightButton" then FC:TogglePoisonFlyout(self, self.slotID) end
+    end)
+    local enchantThrottle = 0
+    enchantBar:SetScript("OnUpdate", function(_, elapsed)
+        enchantThrottle = enchantThrottle + elapsed
+        if enchantThrottle >= 1.0 then
+            enchantThrottle = 0
+            FC:UpdateEnchantTracker()
+        end
+    end)
+    FC.EnchantBar = enchantBar
+    FC.EnchantSlot = enchantSlot
+
     local poisonThrottle = 0
     poisonBar:SetScript("OnUpdate", function(self, elapsed)
         poisonThrottle = poisonThrottle + elapsed
@@ -8780,7 +8815,7 @@ function FC:PaintPoisonBadge(badge, state, charges, secondsLeft)
         return
     end
     badge.chargesText:SetText(charges and charges > 0 and charges or "")
-    badge.durationBar:SetValue(math.min(secondsLeft or 0, 1800))
+    badge.durationBar:SetValue(math.min(secondsLeft or 0, badge.fullTime or 1800))
     badge.durationBar:SetStatusBarColor(c.line[1], c.line[2], c.line[3], 1)
     badge.durationBar:Show()
 end
@@ -8980,7 +9015,7 @@ function FC:GetOrCreatePoisonFlyout()
         -- Right-clicking the other weapon's slot goes straight to its menu
         if button == "RightButton" then
             for _, slot in ipairs({ FC.PoisonMH, FC.PoisonOH }) do
-                if slot.slotID ~= openSlotID and slot:IsMouseOver() then
+                if slot.slotID ~= openSlotID and slot:IsVisible() and slot:IsMouseOver() then
                     FC:TogglePoisonFlyout(slot, slot.slotID)
                     break
                 end
@@ -8992,10 +9027,12 @@ function FC:GetOrCreatePoisonFlyout()
     flyout:SetScript("OnShow", function(self)
         dismiss:Show()
         FC:UpdatePoisonTracker()
+        FC:UpdateEnchantTracker()
     end)
     flyout:SetScript("OnHide", function()
         dismiss:Hide()
         FC:UpdatePoisonTracker()
+        FC:UpdateEnchantTracker()
     end)
 
     FC.PoisonFlyout = flyout
@@ -9011,6 +9048,9 @@ local function GetPoisonFlyoutButton(index, parent)
     local btn = CreateFrame("Button", "ForeverClassesPoisonApplyBtn" .. index, parent, template)
     btn:SetFrameLevel(parent:GetFrameLevel() + 2)
     btn:RegisterForClicks("AnyUp", "AnyDown")
+    -- Act on the press, whatever the player's "cast on key down" option says: the menu
+    -- closes on the press, so an action on the release would never happen
+    btn:SetAttribute("useOnKeyDown", true)
 
     btn:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8x8" })
 
@@ -9061,6 +9101,10 @@ local function GetPoisonFlyoutButton(index, parent)
             GameTooltip:SetOwner(self, parent.opensLeft and "ANCHOR_LEFT" or "ANCHOR_RIGHT")
             GameTooltip:SetItemByID(self.itemID)
             GameTooltip:Show()
+        elseif self.enchantSpellID and GameTooltip.SetSpellByID then
+            GameTooltip:SetOwner(self, parent.opensLeft and "ANCHOR_LEFT" or "ANCHOR_RIGHT")
+            GameTooltip:SetSpellByID(self.enchantSpellID)
+            GameTooltip:Show()
         end
     end)
     btn:SetScript("OnLeave", function()
@@ -9093,7 +9137,8 @@ function FC:PopulatePoisonFlyoutItems()
     local menu = FC.PoisonFlyout
     if not menu or not menu.currentTargetSlot then return end
 
-    local poisons = FC:ScanPoisonsInBags()
+    -- The same menu lists a Rogue's poisons or a Shaman's weapon enchants
+    local poisons = menu.showsEnchants and FC:GetKnownWeaponEnchants() or FC:ScanPoisonsInBags()
     local numPoisons = #poisons
 
     for _, btn in ipairs(poisonFlyoutButtons) do
@@ -9111,7 +9156,7 @@ function FC:PopulatePoisonFlyoutItems()
     local rowHeight = POISON_ICON_SIZE + 6
     local padding = 3
 
-    local currentSlot = (menu.currentTargetSlot == 16) and FC.PoisonMH or FC.PoisonOH
+    local currentSlot = (menu.showsEnchants and FC.EnchantSlot) or ((menu.currentTargetSlot == 16) and FC.PoisonMH) or FC.PoisonOH
     local activeName = currentSlot and currentSlot.poisonName
     local hasExact = false
     for _, poison in ipairs(poisons) do
@@ -9128,6 +9173,7 @@ function FC:PopulatePoisonFlyoutItems()
 
         btn.itemID = poison.itemID
         btn.itemLink = poison.link
+        btn.enchantSpellID = poison.spellID
         btn.icon:SetTexture(poison.texture)
         btn.nameText:SetText(poison.name)
         btn.countText:SetText(poison.count)
@@ -9146,9 +9192,14 @@ function FC:PopulatePoisonFlyoutItems()
             btn.nameText:SetTextColor(0.79, 0.80, 0.83)
         end
 
-        local macroText = string.format("/use item:%d\n/use %d", poison.itemID, menu.currentTargetSlot)
-        btn:SetAttribute("type", "macro")
-        btn:SetAttribute("macrotext", macroText)
+        if poison.spellID then
+            btn:SetAttribute("type", "spell")
+            btn:SetAttribute("spell", poison.spellID)
+        else
+            local macroText = string.format("/use item:%d\n/use %d", poison.itemID, menu.currentTargetSlot)
+            btn:SetAttribute("type", "macro")
+            btn:SetAttribute("macrotext", macroText)
+        end
 
         btn:Show()
     end
@@ -9164,7 +9215,7 @@ end
 local function PlacePoisonFlyout(menu, anchorFrame, targetSlotID)
     local gap = 8
     local scale = (anchorFrame:GetEffectiveScale() or 1) / (UIParent:GetEffectiveScale() or 1)
-    local hud = FC.PoisonBar or anchorFrame
+    local hud = (anchorFrame == FC.EnchantSlot and FC.EnchantBar) or FC.PoisonBar or anchorFrame
     local left = (hud:GetLeft() or 0) * scale - gap
     local right = (hud:GetRight() or 0) * scale + gap
     local bottom = (anchorFrame:GetBottom() or 0) * scale
@@ -9190,11 +9241,12 @@ end
 
 function FC:TogglePoisonFlyout(anchorFrame, targetSlotID)
     if InCombatLockdown and InCombatLockdown() then
-        DEFAULT_CHAT_FRAME:AddMessage("|cff00ccff[ForeverClasses]|r |cffff2020Cannot modify poisons in combat!|r")
+        DEFAULT_CHAT_FRAME:AddMessage("|cff00ccff[ForeverClasses]|r |cffff2020Cannot change " .. (anchorFrame == FC.EnchantSlot and "weapon enchants" or "poisons") .. " in combat!|r")
         return
     end
 
     local menu = FC:GetOrCreatePoisonFlyout()
+    menu.showsEnchants = (anchorFrame == FC.EnchantSlot)
     if menu:IsShown() and menu.currentTargetSlot == targetSlotID then
         menu:Hide()
         return
@@ -9244,6 +9296,203 @@ function FC:CheckMissingPoisonReminder(triggerContext, isReadyCheck)
     FC.lastPoisonMessage = now
     DEFAULT_CHAT_FRAME:AddMessage(string.format("|cff00ccff[ForeverClasses]|r |cffffd100Poison Reminder (%s):|r Missing poison on |cffff4444%s|r weapon!", triggerContext or "Notice", table.concat(missing, " & ")))
     if isReadyCheck or isNews then PlayPoisonSound(isReadyCheck) end
+end
+
+-- ============================================================================
+-- Shaman Weapon Enchant (Windfury, Rockbiter, Flametongue, Frostbrand)
+-- One icon in the left corner under the bars. Looks and behaves like the poison slots.
+-- ============================================================================
+do
+    local ENCHANTS = {
+        { key = "windfury",    ids = { 8232, 8235, 10486, 16362 } },
+        { key = "rockbiter",   ids = { 8017, 8018, 8019, 10399, 16314, 16315, 16316 } },
+        { key = "flametongue", ids = { 8024, 8027, 8030, 16339, 16341, 16342 } },
+        { key = "frostbrand",  ids = { 8033, 8038, 10456, 16355, 16356 } },
+    }
+    local LOW_SECONDS = 300
+    local BRIEF_SECONDS = 60
+    local MESSAGE_GAP = 300
+
+    local enchantBySpell, keyByEnchantID = {}, {}
+    for _, enchant in ipairs(ENCHANTS) do
+        for _, id in ipairs(enchant.ids) do enchantBySpell[id] = enchant end
+    end
+
+    local function Knows(spellID)
+        for _, check in ipairs({ IsPlayerSpell or false, IsSpellKnown or false, C_SpellBook and C_SpellBook.IsSpellKnown or false }) do
+            if check then
+                local ok, known = pcall(check, spellID)
+                if ok and not IsSecret(known) and known then return true end
+            end
+        end
+        return false
+    end
+
+    local function GetNameAndIcon(spellID)
+        if not (C_Spell and C_Spell.GetSpellInfo) then return nil end
+        local ok, info = pcall(C_Spell.GetSpellInfo, spellID)
+        if ok and info and not IsSecret(info.name) and not IsSecret(info.iconID) then return info.name, info.iconID end
+        return nil
+    end
+
+    -- The enchants you have learned, each with its highest rank
+    function FC:GetKnownWeaponEnchants()
+        local list = {}
+        for _, enchant in ipairs(ENCHANTS) do
+            for i = #enchant.ids, 1, -1 do
+                if Knows(enchant.ids[i]) then
+                    local name, icon = GetNameAndIcon(enchant.ids[i])
+                    if name then
+                        list[#list + 1] = { key = enchant.key, name = name, texture = icon, count = "", spellID = enchant.ids[i] }
+                    end
+                    break
+                end
+            end
+        end
+        return list
+    end
+
+    function FC:NoteWeaponEnchantCast(spellID)
+        if IsSecret(spellID) or not enchantBySpell[spellID] or not FC.EnchantSlot then return end
+        FC.lastEnchantCast = { key = enchantBySpell[spellID].key, time = GetTime(), before = FC.EnchantSlot.lastEnchantID }
+    end
+
+    -- Which of the four is on the weapon? Returns nil for anything else, such as a sharpening stone.
+    local function FindKey(enchantID, lines)
+        if enchantID and keyByEnchantID[enchantID] then return keyByEnchantID[enchantID] end
+
+        local cast = FC.lastEnchantCast
+        if cast and enchantID and enchantID ~= cast.before and GetTime() - cast.time < 5 then return cast.key end
+
+        local nativeIcon = GetNativeEnchantIcon(16, enchantID)
+        for _, enchant in ipairs(ENCHANTS) do
+            local name, icon = GetNameAndIcon(enchant.ids[1])
+            if name then
+                name = string.lower(name)
+                for _, line in ipairs(lines) do
+                    -- "Windfury 4" on the weapon belongs to the spell "Windfury Weapon"
+                    local text = string.gsub(string.lower(line), "%s*%d+$", "")
+                    if #text >= 4 and string.find(name, text, 1, true) then return enchant.key end
+                end
+                if nativeIcon and nativeIcon == icon then return enchant.key end
+            end
+        end
+        return nil
+    end
+
+    local function Identify(slot, enchantID)
+        local inCombat = InCombatLockdown and InCombatLockdown()
+        local timed = inCombat and {} or GetWeaponEnchantLines(16)
+        slot.enchantKey = FindKey(enchantID, timed)
+        slot.poisonName, slot.poisonIcon = nil, nil
+        if slot.enchantKey then
+            if enchantID then keyByEnchantID[enchantID] = slot.enchantKey end
+            for _, enchant in ipairs(ENCHANTS) do
+                if enchant.key == slot.enchantKey then
+                    slot.poisonName, slot.poisonIcon = GetNameAndIcon(enchant.ids[1])
+                end
+            end
+            slot.resolved = true
+            local charData = FC.GetCharData and FC:GetCharData()
+            if charData then charData.lastWeaponEnchantIcon = slot.poisonIcon end
+        else
+            slot.poisonName, slot.poisonIcon = timed[1], GetNativeEnchantIcon(16, enchantID)
+            slot.resolved = timed[1] ~= nil
+        end
+    end
+
+    local function Paint(slot, seconds)
+        slot.currentExp = seconds
+        slot.state = seconds <= LOW_SECONDS and "LOW" or "ACTIVE"
+        slot.icon:SetTexture(slot.poisonIcon or (GetInventoryItemTexture and GetInventoryItemTexture("player", 16)) or "Interface\\Icons\\Spell_Nature_Cyclone")
+        FC:PaintPoisonBadge(slot, slot.state, nil, seconds)
+        if slot.state == "LOW" then slot.chargesText:SetText(math.max(1, math.ceil(seconds / 60)) .. "m") end
+    end
+
+    -- Returns true when the game told us what is on the weapon
+    function FC:UpdateEnchantTracker()
+        local bar, slot = FC.EnchantBar, FC.EnchantSlot
+        if not bar or not ForeverClassesDB then return false end
+
+        local _, classToken = UnitClass("player")
+        if classToken == "SHAMAN" and not FC.knowsWeaponEnchant then
+            FC.knowsWeaponEnchant = #FC:GetKnownWeaponEnchants() > 0
+        end
+        if classToken ~= "SHAMAN" or ForeverClassesDB.showWeaponEnchant == false or not FC.knowsWeaponEnchant or not GetWeaponEnchantInfo then
+            bar:Hide()
+            return false
+        end
+
+        local now = GetTime()
+        local has, expiration, _, enchantID = GetWeaponEnchantInfo()
+        if IsSecret(has) or IsSecret(expiration) or IsSecret(enchantID) then
+            -- Hidden in combat: the time that was known before simply runs on
+            local seconds = slot.expiresAt and math.floor(slot.expiresAt - now) or 0
+            if seconds > 0 then Paint(slot, seconds) end
+            return false
+        end
+
+        local seconds = has and math.floor((expiration or 0) / 1000) or 0
+        if has then
+            if not slot.hasEnchant or slot.lastEnchantID ~= enchantID then
+                slot.lastEnchantID, slot.resolved, slot.enchantKey = enchantID, false, nil
+                slot.isBrief = seconds <= BRIEF_SECONDS
+            end
+            slot.hasEnchant = true
+            if not slot.resolved then Identify(slot, enchantID) end
+            -- A totem can lend the weapon an enchant for some seconds. That is not yours.
+            if slot.isBrief and not slot.enchantKey then has = false end
+        else
+            slot.hasEnchant, slot.lastEnchantID, slot.resolved, slot.enchantKey = false, nil, nil, nil
+        end
+
+        if has then
+            slot.hadEnchant, slot.missingSince, slot.missingTold = true, nil, nil
+            slot.expiresAt = now + seconds
+            -- The line is full at the longest time seen, so it fits whatever the game gives
+            local full = ForeverClassesDB.weaponEnchantTime or 1800
+            if slot.enchantKey and seconds > full then
+                full = math.ceil(seconds / 60) * 60
+                ForeverClassesDB.weaponEnchantTime = full
+            end
+            if slot.fullTime ~= full then
+                slot.fullTime = full
+                slot.durationBar:SetMinMaxValues(0, full)
+            end
+            Paint(slot, seconds)
+        else
+            slot.missingSince = slot.missingSince or now
+            slot.poisonName, slot.poisonIcon, slot.currentExp, slot.expiresAt = nil, nil, nil, nil
+            slot.state = HasPoisonableWeapon(16) and "MISSING" or "NONE"
+            local charData = FC.GetCharData and FC:GetCharData()
+            slot.icon:SetTexture((charData and charData.lastWeaponEnchantIcon) or (GetInventoryItemTexture and GetInventoryItemTexture("player", 16)) or "Interface\\Icons\\Spell_Nature_Cyclone")
+            FC:PaintPoisonBadge(slot, slot.state)
+        end
+        bar:Show()
+
+        -- Two seconds, because the game can lose sight of an enchant for a moment
+        if slot.state == "MISSING" and slot.hadEnchant and not slot.missingTold and now - slot.missingSince >= 2
+            and not (InCombatLockdown and InCombatLockdown()) then
+            FC:TellMissingEnchant("Ran out")
+        end
+        return true
+    end
+
+    function FC:TellMissingEnchant(triggerContext, isReadyCheck)
+        local slot, now = FC.EnchantSlot, GetTime()
+        local isNews = not slot.missingTold
+        slot.missingTold = true
+        if ForeverClassesDB.enchantReminders == false then return end
+        if not isReadyCheck and not isNews and FC.lastEnchantMessage and now - FC.lastEnchantMessage < MESSAGE_GAP then return end
+        FC.lastEnchantMessage = now
+        DEFAULT_CHAT_FRAME:AddMessage(string.format("|cff00ccff[ForeverClasses]|r |cffffd100Weapon Reminder (%s):|r Your weapon has |cffff4444no enchant|r!", triggerContext or "Notice"))
+    end
+
+    function FC:CheckMissingEnchantReminder(triggerContext, isReadyCheck)
+        if FC:UpdateEnchantTracker() and FC.EnchantSlot.state == "MISSING" then
+            FC:TellMissingEnchant(triggerContext, isReadyCheck)
+        end
+    end
 end
 
 function FC:FormatTotemTime(s)
@@ -9909,6 +10158,7 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
         pcall(function() FC:UpdateComboPoints() end)
         pcall(function() FC:UpdateTotems() end)
         pcall(function() FC:UpdatePoisonTracker() end)
+        pcall(function() FC:UpdateEnchantTracker() end)
         pcall(function() FC:UpdateDebuffs() end)
         pcall(function() FC:UpdateCooldowns() end)
         if FC.CreateMinimapButton then
@@ -9946,6 +10196,7 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
         pcall(function() FC:UpdateComboPoints() end)
         pcall(function() FC:UpdateTotems() end)
         pcall(function() FC:UpdatePoisonTracker() end)
+        pcall(function() FC:UpdateEnchantTracker() end)
         pcall(function() FC:UpdateDebuffs() end)
         pcall(function() FC:UpdateCooldowns() end)
         if FC.CreateMinimapButton then
@@ -9957,6 +10208,7 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
         if C_Timer and C_Timer.After then
             C_Timer.After(3, function()
                 if FC.CheckMissingPoisonReminder then pcall(FC.CheckMissingPoisonReminder, FC, "Entered World") end
+                pcall(FC.CheckMissingEnchantReminder, FC, "Entered World")
             end)
         end
     elseif event == "ACTIVE_TALENT_GROUP_CHANGED" then
@@ -10024,18 +10276,22 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
         pcall(function() FC:UpdateCooldowns() end)
         pcall(function() FC:UpdateTotems() end)
         pcall(function() FC:UpdatePoisonTracker() end)
+        pcall(function() FC:UpdateEnchantTracker() end)
         if FC.CheckMissingPoisonReminder then pcall(FC.CheckMissingPoisonReminder, FC, "Exited Combat") end
+        pcall(FC.CheckMissingEnchantReminder, FC, "Exited Combat")
         if FC.AttachEssentialCooldowns then
             pcall(FC.AttachEssentialCooldowns, FC)
         end
     elseif event == "UNIT_INVENTORY_CHANGED" then
         if arg1 == "player" or arg1 == nil then
             if FC.UpdatePoisonTracker then pcall(FC.UpdatePoisonTracker, FC) end
+            pcall(FC.UpdateEnchantTracker, FC)
         end
     elseif event == "BAG_UPDATE_DELAYED" then
         if FC.OnBagUpdateDelayed then pcall(FC.OnBagUpdateDelayed, FC) end
     elseif event == "READY_CHECK" then
         if FC.CheckMissingPoisonReminder then pcall(FC.CheckMissingPoisonReminder, FC, "Ready Check", true) end
+        pcall(FC.CheckMissingEnchantReminder, FC, "Ready Check", true)
     elseif event == "PLAYER_TARGET_CHANGED" or event == "UNIT_COMBO_POINTS" or event == "COMBO_TARGET_CHANGED" then
         if event == "PLAYER_TARGET_CHANGED" then
             FC.previousComboPoints = 0
@@ -10617,6 +10873,7 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
             elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
                 if FC.CheckStealthStateChange then pcall(FC.CheckStealthStateChange, FC) end
                 local castSpellID = (type(arg3) == "number" and arg3) or (type(arg2) == "number" and arg2)
+                if castSpellID then FC:NoteWeaponEnchantCast(castSpellID) end
                 local castSpellName = nil
                 if castSpellID and C_Spell and C_Spell.GetSpellInfo then
                     local ok, sInfo = pcall(C_Spell.GetSpellInfo, castSpellID)
