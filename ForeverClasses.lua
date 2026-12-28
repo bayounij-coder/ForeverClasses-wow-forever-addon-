@@ -6533,7 +6533,6 @@ end
 -- Addons cannot read charges in combat, or see that a buff ended early. For these buffs
 -- the game fills in the icon, timer and charges. Nothing here reads or guesses a number.
 -- The ids are those of the buff, which can differ from the id of the ability.
--- Death Wish is missing on purpose: the game counts it as a debuff.
 -- ============================================================================
 local CHARGE_BUFF_IDS = {
     ["lightning shield"] = { 324, 325, 905, 945, 8134, 10431, 10432, 432143, 432144, 432145, 432146, 432147, 432148, 432149 },
@@ -6576,6 +6575,7 @@ local CHARGE_BUFF_IDS = {
     ["retaliation"] = { 20230 },
     ["recklessness"] = { 1719 },
     ["last stand"] = { 12975, 12976 },
+    ["death wish"] = { 12328 },
     ["holy shield"] = { 20925, 20927, 20928 },
     ["divine shield"] = { 642, 1020 },
     ["seal of righteousness"] = { 20154, 21084, 20287, 20288, 20289, 20290, 20291, 20292, 20293 },
@@ -6600,6 +6600,8 @@ local CHARGE_BUFF_IDS = {
 local ONE_USE_BUFFS = { ["inner focus"] = true, ["nature's swiftness"] = true, ["combustion"] = true, ["elemental mastery"] = true, ["presence of mind"] = true, ["cold blood"] = true }
 -- Can come from your pet or another player, and count for you all the same
 local ANY_CASTER_BUFFS = { ["power word: shield"] = true, ["battle shout"] = true, ["sacrifice"] = true, ["blessing of protection"] = true }
+-- Put on yourself, but the game lists them with your debuffs
+local SELF_DEBUFFS = { ["death wish"] = true }
 FC.CHARGE_BUFF_IDS = CHARGE_BUFF_IDS
 
 -- An attack can miss, so using it proves nothing. Its buff on you is only ever shown when
@@ -6812,7 +6814,7 @@ local function GetChargeOverlay(btn, buff)
     btn.chargeOverlays = btn.chargeOverlays or {}
     return GetAuraOverlay(btn, btn.chargeOverlays, buff, {
         unit = "player",
-        filter = ANY_CASTER_BUFFS[buff] and "HELPFUL" or "HELPFUL|PLAYER",
+        filter = SELF_DEBUFFS[buff] and "HARMFUL|PLAYER" or ANY_CASTER_BUFFS[buff] and "HELPFUL" or "HELPFUL|PLAYER",
         filters = ChargeBuffFilters(buff),
         look = CHARGE_LOOK,
     })
