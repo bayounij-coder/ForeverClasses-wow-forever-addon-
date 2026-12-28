@@ -8267,17 +8267,16 @@ function FC:GetComboPoints()
         return FC.testComboPoints
     end
 
-    local cp = 0
-
-    -- 1. Classic target-based combo points
+    -- 1. Combo points belong to the target. Zero is a real answer: this target has none.
     if GetComboPoints then
         local ok, pts = pcall(GetComboPoints, "player", "target")
-        if ok and pts and not IsSecret(pts) and pts > 0 then
+        if ok and pts and not IsSecret(pts) then
             return pts
         end
     end
 
-    -- 2. Modern engine combo points (UnitPower with ComboPoints power type = 4)
+    -- 2. Only if the game gives no answer above: UnitPower (ComboPoints = 4) keeps the
+    -- points of the last target you built on, also after you switch to another one
     if UnitPower then
         local cpType = (Enum and Enum.PowerType and Enum.PowerType.ComboPoints) or 4
         local ok, pts = pcall(UnitPower, "player", cpType)
@@ -9787,6 +9786,7 @@ pcall(eventFrame.RegisterUnitEvent, eventFrame, "UNIT_SPELLCAST_INTERRUPTIBLE", 
 pcall(eventFrame.RegisterUnitEvent, eventFrame, "UNIT_SPELLCAST_NOT_INTERRUPTIBLE", "target")
 eventFrame:RegisterEvent("CVAR_UPDATE")
 pcall(eventFrame.RegisterEvent, eventFrame, "UNIT_COMBO_POINTS")
+pcall(eventFrame.RegisterEvent, eventFrame, "COMBO_TARGET_CHANGED")
 eventFrame:RegisterEvent("PLAYER_DEAD")
 eventFrame:RegisterEvent("PLAYER_ALIVE")
 eventFrame:RegisterEvent("PLAYER_UNGHOST")
@@ -10036,7 +10036,7 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
         if FC.OnBagUpdateDelayed then pcall(FC.OnBagUpdateDelayed, FC) end
     elseif event == "READY_CHECK" then
         if FC.CheckMissingPoisonReminder then pcall(FC.CheckMissingPoisonReminder, FC, "Ready Check", true) end
-    elseif event == "PLAYER_TARGET_CHANGED" or event == "UNIT_COMBO_POINTS" then
+    elseif event == "PLAYER_TARGET_CHANGED" or event == "UNIT_COMBO_POINTS" or event == "COMBO_TARGET_CHANGED" then
         if event == "PLAYER_TARGET_CHANGED" then
             FC.previousComboPoints = 0
             FC.needsCooldownRefresh = true
