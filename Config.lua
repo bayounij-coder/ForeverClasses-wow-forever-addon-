@@ -42,6 +42,7 @@ FC.Defaults = {
     relativePoint = "CENTER",
     x = 0,
     y = -140,
+    hudScale = 1,              -- Size of the whole HUD (0.80 - 1.50), the same for all characters
     movementMode = "FREE",     -- "FREE", "MODIFIER", "LOCKED"
     modifierKey = "ALT",       -- "ALT", "SHIFT", "CTRL"
     showIncomingHeals = true,  -- Show upcoming heals
@@ -51,6 +52,8 @@ FC.Defaults = {
     classColorHealth = false,   -- Class-colored health bar
     lowHealthWarning = true,   -- Flash warning pulse when HP <= threshold%
     lowHealthThreshold = 33,   -- Low health trigger percentage (default 33%)
+    targetDebuffs = true,      -- Time left on your debuffs on the target, on the ability icons
+    kickAlert = true,          -- Light up your interrupt while the target casts something you can stop
     showDebuffs = true,        -- Show harmful debuff icons docked to right of bar
     showCooldowns = true,      -- Show internal customizable ability bar docked above health bar
     cooldownSlotCount = 7,     -- Number of ability & cooldown slots to display (0-7, 0 = Off)
@@ -205,9 +208,9 @@ function FC:GetCooldownSwapSlots(slotIndex)
     return charData.cooldownSwapSlots
 end
 
+-- The slot count is not in this list: it lives in charData.cooldownSlotCount and only
+-- SetCooldownSlotCount may change it, so one character can never hand it to another.
 FC.PER_CHAR_SETTINGS = {
-    "cooldownSlotCount",
-    "showCooldowns",
     "cooldownPulse",
     "classColorHealth",
     "showIncomingHeals",
@@ -215,6 +218,8 @@ FC.PER_CHAR_SETTINGS = {
     "showTotems",
     "lowHealthWarning",
     "lowHealthThreshold",
+    "kickAlert",
+    "targetDebuffs",
     "showDebuffs",
     "autoFade",
     "autoFadeAlpha",
@@ -230,20 +235,24 @@ function FC:SaveCharSetting(key, val)
     if not key then return end
     local charData = FC.GetCharData and FC:GetCharData()
     if charData and charData ~= FC.tempCharData then
-        if not charData.settings then charData.settings = {} end
-        charData.settings[key] = val
         if key == "cooldownSlotCount" then
             charData.cooldownSlotCount = val
             charData.showCooldowns = (val > 0)
+            return
         elseif key == "showCooldowns" then
             charData.showCooldowns = val
+            return
         end
+        if not charData.settings then charData.settings = {} end
+        charData.settings[key] = val
     end
 end
 
 function FC:SyncActiveCharSettings()
     local charData = FC.GetCharData and FC:GetCharData()
     if not charData or charData == FC.tempCharData then return end
+    -- Until this character's settings are loaded, ForeverClassesDB still holds the last character's
+    if FC.settingsLoadedFor ~= charData then return end
     if not charData.settings then charData.settings = {} end
     if FC.PER_CHAR_SETTINGS and ForeverClassesDB then
         for _, k in ipairs(FC.PER_CHAR_SETTINGS) do
@@ -251,10 +260,6 @@ function FC:SyncActiveCharSettings()
                 charData.settings[k] = ForeverClassesDB[k]
             end
         end
-    end
-    if ForeverClassesDB and ForeverClassesDB.cooldownSlotCount ~= nil then
-        charData.cooldownSlotCount = ForeverClassesDB.cooldownSlotCount
-        charData.showCooldowns = (ForeverClassesDB.cooldownSlotCount > 0)
     end
 end
 
@@ -390,21 +395,17 @@ function FC:LoadCharacterCooldowns()
     FC.currentCharData = charData
 
     -- 1. Restore per-character cooldown slot count & visibility
-    if charData.cooldownSlotCount ~= nil then
-        ForeverClassesDB.cooldownSlotCount = charData.cooldownSlotCount
-        ForeverClassesDB.showCooldowns = (charData.cooldownSlotCount > 0)
-    elseif ForeverClassesDB.cooldownSlotCount ~= nil then
-        charData.cooldownSlotCount = ForeverClassesDB.cooldownSlotCount
-        charData.showCooldowns = (ForeverClassesDB.cooldownSlotCount > 0)
-    else
-        charData.cooldownSlotCount = 7
-        charData.showCooldowns = true
-        ForeverClassesDB.cooldownSlotCount = 7
-        ForeverClassesDB.showCooldowns = true
+    if charData.cooldownSlotCount == nil then
+        charData.cooldownSlotCount = FC.Defaults.cooldownSlotCount -- new character: never the last one's count
     end
+    charData.showCooldowns = (charData.cooldownSlotCount > 0)
+    ForeverClassesDB.cooldownSlotCount = charData.cooldownSlotCount
+    ForeverClassesDB.showCooldowns = charData.showCooldowns
 
     -- 2. Restore per-character general settings
     if charData.settings then
+        charData.settings.cooldownSlotCount = nil -- second copies from older versions
+        charData.settings.showCooldowns = nil
         for k, v in pairs(charData.settings) do
             ForeverClassesDB[k] = v
         end
@@ -418,6 +419,8 @@ function FC:LoadCharacterCooldowns()
             end
         end
     end
+
+    FC.settingsLoadedFor = charData
 
     local hasAnySlot = false
     if charData.cooldownSlots then
@@ -472,6 +475,12 @@ function FC:InitDB()
     end
     if ForeverClassesDB.cooldownPulse == nil then
         ForeverClassesDB.cooldownPulse = true
+    end
+    if ForeverClassesDB.targetDebuffs == nil then
+        ForeverClassesDB.targetDebuffs = true
+    end
+    if ForeverClassesDB.kickAlert == nil then
+        ForeverClassesDB.kickAlert = true
     end
     if ForeverClassesDB.showTotems == nil then
         ForeverClassesDB.showTotems = true
@@ -814,6 +823,44 @@ function FC:CreateConfigWindow()
         icon:SetTexture(sample.icon)
     end
 
+    -- Rogue: Deadly Poison, with Sprint and Evasion above it, where the HUD shows them
+    local previewLeftIcons = CreateFrame("Frame", nil, hudCluster)
+    previewLeftIcons:SetSize(FC.LEFT_ICON_SIZE, FC.LEFT_ICON_SIZE)
+    previewLeftIcons:SetPoint("TOPRIGHT", previewHealthContainer, "TOPLEFT", -11, -2)
+    for _, sample in ipairs({
+        { id = 2818, icon = "Interface\\Icons\\Ability_Rogue_DualWeild",   column = 0, row = 0, time = "9.4", stacks = "5" },
+        { id = 2983, icon = "Interface\\Icons\\Ability_Rogue_Sprint",      column = 0, row = 1, time = "12s" },
+        { id = 5277, icon = "Interface\\Icons\\Spell_Shadow_ShadowWard",   column = 1, row = 1, time = "14s" },
+    }) do
+        local step = FC.LEFT_ICON_SIZE + FC.LEFT_ICON_GAP
+        local fontPath = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF"
+        local onTarget = sample.stacks ~= nil
+        local sampleIcon = CreateFrame("Frame", nil, previewLeftIcons, BackdropTemplateString)
+        sampleIcon:SetSize(FC.LEFT_ICON_SIZE, FC.LEFT_ICON_SIZE)
+        sampleIcon:SetPoint("RIGHT", previewLeftIcons, "RIGHT", -sample.column * step, sample.row * step)
+        -- Coral on the target, gold on you
+        ApplyWHITE8X8Backdrop(sampleIcon, 0.08, 0.09, 0.12, 0.95, 1.00, onTarget and 0.38 or 0.82, onTarget and 0.28 or 0.00, 1, 1)
+        local icon = sampleIcon:CreateTexture(nil, "ARTWORK")
+        icon:SetPoint("TOPLEFT", sampleIcon, "TOPLEFT", 1, -1)
+        icon:SetPoint("BOTTOMRIGHT", sampleIcon, "BOTTOMRIGHT", -1, 1)
+        icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        icon:SetTexture((C_Spell and C_Spell.GetSpellTexture and C_Spell.GetSpellTexture(sample.id)) or sample.icon)
+
+        local timeText = sampleIcon:CreateFontString(nil, "OVERLAY")
+        timeText:SetFont(fontPath, 12, "OUTLINE")
+        timeText:SetPoint("CENTER", sampleIcon, "CENTER", 0, onTarget and 3 or 0)
+        timeText:SetTextColor(1.0, onTarget and 0.72 or 0.88, onTarget and 0.60 or 0.20, 1)
+        timeText:SetText(sample.time)
+        if onTarget then
+            local stackText = sampleIcon:CreateFontString(nil, "OVERLAY")
+            stackText:SetFont(fontPath, 15, "OUTLINE")
+            stackText:SetPoint("BOTTOMRIGHT", sampleIcon, "BOTTOMRIGHT", 4, -4)
+            stackText:SetTextColor(1, 1, 1, 1)
+            stackText:SetText(sample.stacks)
+        end
+    end
+    f.previewLeftIcons = previewLeftIcons
+
     -- Same sizes as the ability bar on the HUD
     local function GetPreviewSlotSize(count)
         if count >= 4 then return (240 - ((count - 1) * 2)) / count end
@@ -834,6 +881,7 @@ function FC:CreateConfigWindow()
     -- Preview Update Engine
     local function UpdateHUDPreview()
         previewDebuffs:SetShown(ForeverClassesDB.showDebuffs and true or false)
+        previewLeftIcons:SetShown(playerClass == "ROGUE" and ForeverClassesDB.targetDebuffs ~= false)
         local isClassColor = ForeverClassesDB.classColorHealth and true or false
         local showHeals = ForeverClassesDB.showIncomingHeals and true or false
         local showTotems = ForeverClassesDB.showTotems and true or false
@@ -1308,6 +1356,13 @@ function FC:CreateConfigWindow()
     AddSlider(pageAbilities, "Ability slots", "0 turns the bar off", "cooldownSlotCount", 0, 7, 1, "",
         function() return FC:GetCooldownSlotCount() end,
         function(val) FC:SetCooldownSlotCount(val) end)
+    AddSwitch(pageAbilities, "Debuffs on the target",
+        select(2, UnitClass("player")) == "ROGUE" and "On the ability's icon, plus the icons on the left"
+            or "Time left on your debuffs, on the ability's icon", "targetDebuffs",
+        function()
+            FC:UpdateLeftIcons()
+            if FC.UpdateCooldowns then FC:UpdateCooldowns() end
+        end)
     AddSwitch(pageAbilities, "Flash when ready", "Pulses when a cooldown ends", "cooldownPulse")
 
     -- ========================================================================
@@ -1338,8 +1393,8 @@ function FC:CreateConfigWindow()
                     SaveSetting("poisonAlertThreshold", val)
                     UpdatePoisons()
                 end, PoisonsOn)
-            AddSwitch(pageClass, "Low poison sound", "Plays once when a poison gets low", "poisonSoundAlert", nil, PoisonsOn)
-            AddSwitch(pageClass, "Missing poison reminder", "Chat message after combat and on ready check", "poisonReminders", nil, PoisonsOn)
+            AddSwitch(pageClass, "Low poison sound", "Plays once when a poison gets low or runs out", "poisonSoundAlert", nil, PoisonsOn)
+            AddSwitch(pageClass, "Missing poison reminder", "Chat message when a weapon has no poison", "poisonReminders", nil, PoisonsOn)
         end
     end
 
@@ -1357,6 +1412,8 @@ function FC:CreateConfigWindow()
             if FC.UpdateHealth then FC:UpdateHealth() end
         end,
         function() return ForeverClassesDB.lowHealthWarning end)
+    AddSwitch(pageAlerts, "Interrupt alert", "Your interrupt ability glows when the target's cast can be stopped", "kickAlert",
+        function() if FC.DrawKickAlerts then FC:DrawKickAlerts() end end)
     AddSwitch(pageAlerts, "Debuffs on you", "Icons to the right of the HUD", "showDebuffs",
         function() if FC.UpdateDebuffs then FC:UpdateDebuffs() end end)
 
@@ -1365,6 +1422,13 @@ function FC:CreateConfigWindow()
     -- ========================================================================
     local pagePosition = CreatePage("position", "Position", "Interface\\Icons\\Ability_Hunter_Pathfinding")
 
+    local rowSize = AddSlider(pagePosition, "HUD size", "The same for all your characters", "hudScale", 80, 150, 5, "%",
+        function() return math.floor(FC:GetHudScale() * 100 + 0.5) end,
+        function(val)
+            FC:BringHudToFront()
+            FC:SetHudScale(val / 100)
+        end)
+    rowSize.control:SetScript("OnMouseDown", function() FC:BringHudToFront() end)
     AddChoice(pagePosition, "Move the HUD", "Drag it with the left mouse button", "movementMode", "FREE", {
         { id = "FREE",     label = "Free" },
         { id = "MODIFIER", label = "Hold key" },
@@ -1422,6 +1486,7 @@ function FC:CreateConfigWindow()
     f:SetScript("OnHide", function()
         if FC.SyncActiveCharSettings then pcall(FC.SyncActiveCharSettings, FC) end
         if FC.RequestFadeCheck then FC:RequestFadeCheck() end
+        FC:SendHudBack()
     end)
 
     f:Hide()
@@ -1948,6 +2013,32 @@ local function HandleSlashCommands(msg)
                 print(string.format("  Slot %d [Active: |cff00ff00%s|r]: Stored: |cffffd100%s|r", i, mainName, poolStr))
             end
         end
+
+    -- Interrupt alert preview (/fc testinterrupt): 4s kickable, then 4s protected
+    elseif cmd == "testinterrupt" or cmd == "testkick" then
+        local slot, name = FC:FindKickSlot()
+        FC.testKickSlot = slot or 1
+        FC.testKick = "kickable"
+        print("|cff00ccff[ForeverClasses]|r Interrupt alert preview on " .. (name or "slot 1 (there is no interrupt on your bar)") .. ": 4s a cast you can stop, then 4s one you cannot.")
+        FC:DrawKickAlerts()
+        if C_Timer and C_Timer.After then
+            C_Timer.After(4, function()
+                FC.testKick = "protected"
+                print("|cff00ccff[ForeverClasses]|r Now a cast you cannot interrupt: grey cross.")
+                FC:DrawKickAlerts()
+            end)
+            C_Timer.After(8, function()
+                FC.testKick = nil
+                FC:DrawKickAlerts()
+            end)
+        end
+
+    -- Interrupt alert check (/fc interruptdebug): prints what the game says about each cast of the target
+    elseif cmd == "interruptdebug" or cmd == "kickdebug" then
+        FC.kickDebug = not FC.kickDebug
+        local slot, name = FC:FindKickSlot()
+        print("|cff00ccff[ForeverClasses]|r Interrupt check " .. (FC.kickDebug and "|cff44ff44on|r: target something that casts." or "|cffff4444off|r."))
+        if FC.kickDebug then print("|cff00ccff[ForeverClasses]|r Interrupt on your bar: " .. (slot and (name .. " (slot " .. slot .. ")") or "none")) end
 
     -- Test cooldown simulation (/fc testcd or /fc-testcd)
     elseif cmd == "testcd" or cmd == "testcds" or cmd == "testcooldown" or (cmd == "test" and (arg1 == "cd" or arg1 == "cooldown")) then
@@ -2551,6 +2642,8 @@ local function HandleSlashCommands(msg)
         print("  |cff00ff00/fc testcp|r (or |cff00ff00/fc-testcp|r) - Test combo points animation (1-5 CP)")
         print("  |cff00ff00/fc cd|r (or |cff00ff00/fc-cds|r) - Toggle ability/cooldown bar above health")
         print("  |cff00ff00/fc testcd|r (or |cff00ff00/fc-testcd|r) - Simulate 7 cooldown states for 8s")
+        print("  |cff00ff00/fc testinterrupt|r - Preview the interrupt alert for 8s")
+        print("  |cff00ff00/fc interruptdebug|r - Print what the game says about each cast of your target")
         print("  |cff00ff00/fc listcds|r - Show abilities assigned to slots 1-7")
         print("  |cff00ff00/fc cd <slot> <spell>|r - Assign ability to slot (e.g. /fc cd 1 Kick)")
         print("  |cff00ff00/fc clearcd <slot>|r - Clear slot 1-7 (or Shift-Right-Click on icon)")

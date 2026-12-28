@@ -307,6 +307,13 @@ local ICE_BARRIER_RANK_SPELLS = { 33405, 27134, 13033, 13032, 13031, 11426 }
 local MANA_SHIELD_RANK_SPELLS = { 10193, 10192, 10191, 8495, 8494, 1463 }
 local SHADOW_WARD_RANK_SPELLS = { 28610, 11740, 11739, 6229 }
 
+-- Potion absorbs. Paladin "protection" spells make you immune and absorb nothing, and
+-- Shadow Protection is also the name of a Priest resistance buff.
+local PROTECTION_POTIONS = {
+    ["fire protection"] = true, ["frost protection"] = true, ["nature protection"] = true,
+    ["arcane protection"] = true, ["holy protection"] = true,
+}
+
 local function IsShieldSpell(cleanName)
     if not cleanName then return false end
     cleanName = string.lower(cleanName)
@@ -317,7 +324,7 @@ local function IsShieldSpell(cleanName)
         or cleanName == "divine aegis"
         or cleanName == "contingency plan"
         or cleanName == "sacrifice"
-        or cleanName:find("protection") ~= nil
+        or PROTECTION_POTIONS[cleanName] == true
 end
 FC.IsShieldSpell = IsShieldSpell
 
@@ -517,6 +524,27 @@ local function GetAbsorbData(unit)
 end
 FC.GetAbsorbData = GetAbsorbData
 
+-- Does the shield reach past the empty part of the health bar? In combat the answer is a
+-- hidden true/false that only the game can read, so it goes straight to the glow.
+local function GetShieldOverflow(countHeals)
+    if not (CreateUnitHealPredictionCalculator and UnitGetDetailedHealPrediction) then return nil end
+    local ok, overflows = pcall(function()
+        local calc = FC.shieldCalculator
+        if not calc then
+            calc = CreateUnitHealPredictionCalculator()
+            FC.shieldCalculator = calc
+        end
+        -- An incoming heal takes up room too, so the shield has less space left
+        local modes = Enum.UnitDamageAbsorbClampMode
+        calc:SetDamageAbsorbClampMode(countHeals and modes.MissingHealth or modes.MissingHealthWithoutIncomingHeals)
+        UnitGetDetailedHealPrediction("player", nil, calc)
+        local _, clamped = calc:GetDamageAbsorbs()
+        return clamped
+    end)
+    if ok then return overflows end
+    return nil
+end
+
 local function GetTotalAbsorbs(unit)
     local abs, _, tot = GetAbsorbData(unit)
     return abs
@@ -559,14 +587,32 @@ end
 -- Power Colors & Resolution (Mana Blue, Rage Red, Energy Yellow)
 -- ============================================================================
 
+-- "bear", "cat" or nil for everything else. The number of a form on the stance bar can't
+-- tell: without Aquatic Form, Cat Form is the second one and Travel Form the third.
+local function GetDruidForm()
+    if UnitPowerType then
+        local ok, power = pcall(UnitPowerType, "player")
+        if ok and not IsSecret(power) and type(power) == "number" then
+            return (power == 1 and "bear") or (power == 3 and "cat") or nil
+        end
+    end
+    if GetShapeshiftFormID then
+        local ok, id = pcall(GetShapeshiftFormID)
+        if ok and not IsSecret(id) then
+            return ((id == 5 or id == 8) and "bear") or (id == 1 and "cat") or nil
+        end
+    end
+    return nil
+end
+
 function FC:GetPowerColor()
     -- 1. Check active shapeshift form for Druids
     local _, classToken = UnitClass("player")
     if classToken == "DRUID" then
-        local form = GetShapeshiftForm and GetShapeshiftForm()
-        if form == 1 then
+        local form = GetDruidForm()
+        if form == "bear" then
             return 0.90, 0.20, 0.20, 1 -- Bear Form (Rage)
-        elseif form == 3 then
+        elseif form == "cat" then
             return 1.00, 0.85, 0.10, 3 -- Cat Form (Energy)
         else
             return 0.00, 0.55, 1.00, 0 -- Caster / Travel / Moonkin (Mana)
@@ -1060,7 +1106,7 @@ function FC:RequestFadeCheck()
 end
 
 function FC:ProcessAutoFade(elapsed)
-    if not FC.Frame then return end
+    if not FC.Frame or FC.hudInFront then return end
 
     -- 1. If feature disabled: ensure full opacity
     if not ForeverClassesDB or not ForeverClassesDB.autoFade then
@@ -1102,6 +1148,104 @@ end
 -- Create Main Resource Frame
 -- ============================================================================
 
+-- ============================================================================
+-- HUD size and place
+-- One scale for the whole HUD. Everything is attached to the main frame, so it grows
+-- together. The saved position is in screen units and means the same at every size.
+-- ============================================================================
+FC.MIN_HUD_SCALE, FC.MAX_HUD_SCALE = 0.80, 1.50
+
+function FC:GetHudScale()
+    local scale = tonumber(ForeverClassesDB and ForeverClassesDB.hudScale) or 1
+    return math.max(FC.MIN_HUD_SCALE, math.min(FC.MAX_HUD_SCALE, scale))
+end
+
+function FC:PlaceHud(frame)
+    local db = ForeverClassesDB
+    frame = frame or FC.Frame
+    if not frame then return end
+    if InCombatLockdown and InCombatLockdown() and frame.IsProtected and frame:IsProtected() then
+        FC.placeHudAfterCombat = true
+        return
+    end
+    FC.placeHudAfterCombat = nil
+    local scale = FC:GetHudScale()
+    frame:SetScale(scale)
+    frame:ClearAllPoints()
+    -- Offsets count in the frame's own, scaled units
+    frame:SetPoint(db.point or "CENTER", UIParent, db.relativePoint or "CENTER", (db.x or 0) / scale, (db.y or -140) / scale)
+end
+
+-- After dragging
+function FC:SaveHudPosition()
+    local point, _, relPoint, x, y = FC.Frame:GetPoint()
+    local scale = FC:GetHudScale()
+    ForeverClassesDB.point = point or "CENTER"
+    ForeverClassesDB.relativePoint = relPoint or "CENTER"
+    ForeverClassesDB.x = math.floor((x or 0) * scale + 0.5)
+    ForeverClassesDB.y = math.floor((y or 0) * scale + 0.5)
+end
+
+-- The middle of the HUD stays where it is, whichever corner or edge it is anchored by
+function FC:SetHudScale(scale)
+    local db = ForeverClassesDB
+    local old = FC:GetHudScale()
+    db.hudScale = scale
+    local growth = FC:GetHudScale() - old
+    if growth == 0 or not FC.Frame then return end
+
+    local point = db.point or "CENTER"
+    local halfW = (FC.Frame:GetWidth() or 0) / 2 * growth
+    local halfH = (FC.Frame:GetHeight() or 0) / 2 * growth
+    local x, y = db.x or 0, db.y or -140
+    if string.find(point, "LEFT", 1, true) then x = x - halfW elseif string.find(point, "RIGHT", 1, true) then x = x + halfW end
+    if string.find(point, "BOTTOM", 1, true) then y = y - halfH elseif string.find(point, "TOP", 1, true) then y = y + halfH end
+    db.x, db.y = x, y
+
+    if FC.HideFlyout then FC:HideFlyout() end
+    if FC.HidePoisonFlyout and not (InCombatLockdown and InCombatLockdown()) then FC:HidePoisonFlyout() end
+    FC:PlaceHud()
+end
+
+-- In front of the settings window while its size is being changed. Only for that moment:
+-- a HUD that stays in front could cover the slider.
+local HUD_FRONT_TIME = 1.5
+local hudFrontUntil = 0
+
+local function SetHudLayer(inFront)
+    local frame = FC.Frame
+    if not frame then return false end
+    if InCombatLockdown and InCombatLockdown() and frame.IsProtected and frame:IsProtected() then return false end
+    frame:SetFrameStrata(inFront and "FULLSCREEN" or "MEDIUM")
+    if FC.LowHealthFrame then FC.LowHealthFrame:SetFrameStrata(inFront and "FULLSCREEN" or "HIGH") end
+    return true
+end
+
+function FC:SendHudBack()
+    if not FC.hudInFront then return end
+    if not SetHudLayer(false) then return end -- tried again after combat
+    FC.hudInFront = nil
+    if FC.RequestFadeCheck then FC:RequestFadeCheck() end
+end
+
+local function CheckHudFront()
+    if not FC.hudInFront then return end
+    if IsMouseButtonDown and IsMouseButtonDown("LeftButton") then hudFrontUntil = GetTime() + HUD_FRONT_TIME end
+    if GetTime() >= hudFrontUntil then
+        FC:SendHudBack()
+    else
+        C_Timer.After(0.2, CheckHudFront)
+    end
+end
+
+function FC:BringHudToFront()
+    hudFrontUntil = GetTime() + HUD_FRONT_TIME
+    if FC.hudInFront or not SetHudLayer(true) then return end
+    FC.hudInFront = true
+    FC.Frame:SetAlpha(1.0) -- not dimmed by the resting fade
+    C_Timer.After(0.2, CheckHudFront)
+end
+
 function FC:CreateHUD()
     if FC.Frame then return end
 
@@ -1111,7 +1255,7 @@ function FC:CreateHUD()
     -- Main Container Frame
     local frame = CreateFrame("Frame", "ForeverClassesFrame", UIParent, BackdropTemplateString)
     frame:SetSize(db.barWidth + 6, totalHeight + 6)
-    frame:SetPoint(db.point or "CENTER", UIParent, db.relativePoint or "CENTER", db.x or 0, db.y or -140)
+    FC:PlaceHud(frame)
     frame:SetFrameStrata("MEDIUM")
     frame:SetClampedToScreen(true)
     frame:SetMovable(true)
@@ -1154,11 +1298,7 @@ function FC:CreateHUD()
         if self.isMoving then
             self:StopMovingOrSizing()
             self.isMoving = false
-            local point, _, relPoint, x, y = self:GetPoint()
-            ForeverClassesDB.point = point or "CENTER"
-            ForeverClassesDB.relativePoint = relPoint or "CENTER"
-            ForeverClassesDB.x = math.floor(x + 0.5)
-            ForeverClassesDB.y = math.floor(y + 0.5)
+            FC:SaveHudPosition()
             if not (InCombatLockdown and InCombatLockdown()) then
                 if FC.AttachEssentialCooldowns then
                     pcall(FC.AttachEssentialCooldowns, FC)
@@ -1171,6 +1311,7 @@ function FC:CreateHUD()
         if self.isMoving then
             self:StopMovingOrSizing()
             self.isMoving = false
+            FC:SaveHudPosition()
         end
     end)
 
@@ -1208,12 +1349,7 @@ function FC:CreateHUD()
     frame:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
     -- Initialize Modern 12.0 HealPredictionCalculator
-    if not FC.healCalculator and CreateUnitHealPredictionCalculator then
-        local ok, calc = pcall(CreateUnitHealPredictionCalculator)
-        if ok and calc then
-            FC.healCalculator = calc
-        end
-    end
+    InitHealCalculator()
 
     -- ========================================================================
     -- Health Bar (Primary)
@@ -1298,7 +1434,11 @@ function FC:CreateHUD()
     absorbBar:SetWidth(db.barWidth)
     absorbBar:Hide()
 
-    local overAbsorbGlow = frame:CreateTexture("ForeverClassesOverAbsorbGlow", "OVERLAY", nil, 7)
+    -- The holder fades with the shield amount, so there is never a glow without a shield
+    local overAbsorbHolder = CreateFrame("Frame", nil, frame)
+    overAbsorbHolder:SetAllPoints(healthBar)
+    overAbsorbHolder:SetFrameLevel(frame:GetFrameLevel() + 6)
+    local overAbsorbGlow = overAbsorbHolder:CreateTexture("ForeverClassesOverAbsorbGlow", "OVERLAY", nil, 7)
     overAbsorbGlow:SetTexture("Interface\\RaidFrame\\Shield-Overshield")
     overAbsorbGlow:SetBlendMode("ADD")
     overAbsorbGlow:SetPoint("BOTTOMLEFT", healthBar, "BOTTOMRIGHT", -7, 0)
@@ -1490,11 +1630,7 @@ function FC:CreateHUD()
             if frame.StopMovingOrSizing and frame.isMoving then
                 frame:StopMovingOrSizing()
                 frame.isMoving = false
-                local point, _, relPoint, x, y = frame:GetPoint()
-                ForeverClassesDB.point = point or "CENTER"
-                ForeverClassesDB.relativePoint = relPoint or "CENTER"
-                ForeverClassesDB.x = math.floor(x + 0.5)
-                ForeverClassesDB.y = math.floor(y + 0.5)
+                FC:SaveHudPosition()
                 if not (InCombatLockdown and InCombatLockdown()) then
                     if FC.AttachEssentialCooldowns then
                         pcall(FC.AttachEssentialCooldowns, FC)
@@ -1811,6 +1947,7 @@ function FC:CreateHUD()
     FC.HealPrediction = healPrediction
     FC.AbsorbBar = absorbBar
     FC.OverAbsorbGlow = overAbsorbGlow
+    FC.OverAbsorbHolder = overAbsorbHolder
     FC.HealthText = healthText
     FC.PowerBar = powerBar
     FC.PowerBg = powerBg
@@ -1829,6 +1966,7 @@ function FC:CreateHUD()
     -- Cooldown & Ability Bar (Phase 2)
     local cooldownBar = FC:CreateCooldownBar(abilityAnchor)
     FC.CooldownBar = cooldownBar
+    pcall(function() FC:UpdateLeftIcons() end)
     pcall(function() if FC.UpdateCooldownBarLayout then FC:UpdateCooldownBarLayout() end end)
 
     -- Safe initial updates
@@ -2030,6 +2168,7 @@ function FC:UpdateHealth()
 
     -- Upcoming Heals (Heal Prediction StatusBar)
     local incoming = 0
+    local healTex = nil -- the heal's fill, only while a heal is shown
 
     if FC.HealPrediction then
         if ForeverClassesDB.showIncomingHeals then
@@ -2068,12 +2207,14 @@ function FC:UpdateHealth()
                 if incoming > 0 then
                     FC.HealPrediction:Show()
                     FC.HealPrediction:SetAlpha(1.0)
+                    healTex = predTex
                 else
                     FC.HealPrediction:Hide()
                 end
             elseif incoming and IsSecret(incoming) then
                 pcall(FC.HealPrediction.SetAlpha, FC.HealPrediction, incoming)
                 FC.HealPrediction:Show()
+                healTex = predTex
             else
                 FC.HealPrediction:Hide()
             end
@@ -2095,12 +2236,15 @@ function FC:UpdateHealth()
             rawAbsorbs, isClamped, totalAbs = GetAbsorbData("player")
         end
 
-        -- Anchor directly to HealthBar texture's right edge
+        -- Anchor to the right edge of whatever comes before the shield
         local healthTex = FC.HealthBar:GetStatusBarTexture()
         FC.AbsorbBar:ClearAllPoints()
         if healthTex then
-            FC.AbsorbBar:SetPoint("TOPLEFT", healthTex, "TOPRIGHT", 0, 0)
-            FC.AbsorbBar:SetPoint("BOTTOMLEFT", healthTex, "BOTTOMRIGHT", 0, 0)
+            -- Health, then the incoming heal, then the shield: the heal pushes the shield right.
+            -- With no heal showing the shield always sits right after the health.
+            local before = healTex or healthTex
+            FC.AbsorbBar:SetPoint("TOPLEFT", before, "TOPRIGHT", 0, 0)
+            FC.AbsorbBar:SetPoint("BOTTOMLEFT", before, "BOTTOMRIGHT", 0, 0)
         else
             FC.AbsorbBar:SetPoint("TOPLEFT", FC.HealthBar, "TOPLEFT", 0, 0)
             FC.AbsorbBar:SetPoint("BOTTOMLEFT", FC.HealthBar, "BOTTOMLEFT", 0, 0)
@@ -2156,19 +2300,27 @@ function FC:UpdateHealth()
 
             if FC.AbsorbBar.overlay then FC.AbsorbBar.overlay:Show() end
 
-            -- Overshield glow: Shown whenever (Current HP + Absorb Shield) reaches/exceeds Max HP
+            -- Overshield glow: Shown whenever (Current HP + shown heal + Absorb Shield) reaches/exceeds Max HP
             if FC.OverAbsorbGlow then
-                if not isSecretAbs and rawAbsorbs and currentHealth and maxHealth and not IsSecret(currentHealth) and not IsSecret(maxHealth) then
+                if not isSecretAbs and rawAbsorbs and currentHealth and maxHealth and not IsSecret(currentHealth) and not IsSecret(maxHealth) and not IsSecret(incoming) then
                     local curH = tonumber(currentHealth) or 0
                     local maxHVal = tonumber(maxHealth) or 1
-                    if (curH + rawAbsorbs) >= (maxHVal - 0.5) then
+                    local healH = healTex and tonumber(incoming) or 0
+                    if (curH + healH + rawAbsorbs) >= (maxHVal - 0.5) then
+                        FC.OverAbsorbHolder:SetAlpha(1.0)
                         FC.OverAbsorbGlow:SetAlpha(1.0)
                         FC.OverAbsorbGlow:Show()
                     else
                         FC.OverAbsorbGlow:Hide()
                     end
                 else
-                    FC.OverAbsorbGlow:Hide()
+                    -- Hidden numbers: the game decides whether the glow shows
+                    local overflows = GetShieldOverflow(healTex ~= nil)
+                    local drawn = overflows ~= nil and pcall(function()
+                        FC.OverAbsorbHolder:SetAlpha(rawAbsorbs)
+                        FC.OverAbsorbGlow:SetAlphaFromBoolean(overflows, 1, 0)
+                    end)
+                    FC.OverAbsorbGlow:SetShown(drawn)
                 end
             end
         else
@@ -4107,6 +4259,11 @@ local function CleanTotemName(name)
     return (strtrim and strtrim(s)) or s:match("^%s*(.-)%s*$") or s
 end
 
+-- Totemic Call and Totemic Recall act on totems but are ordinary spells
+local function IsTotemName(cleanName)
+    return cleanName ~= nil and cleanName:find("totem", 1, true) ~= nil and not cleanName:find("^totemic")
+end
+
 local TOTEM_SPELL_SLOTS = {
     -- Fire Totems (Slot 1)
     ["searing totem"] = 1,
@@ -4215,10 +4372,42 @@ local TOTEM_RANGE_DATA = {
     ["wrath of air totem"] = { buff = "wrath of air", range = 20 },
 }
 
+-- In combat the game hides how long a totem has left, but it can still say that a totem is
+-- gone. Without that answer the totem stays on the HUD until its time is up.
+function FC:DropDestroyedTotems(force)
+    if not (InCombatLockdown and InCombatLockdown()) then return false end
+    if not GetTotemInfo or not FC.activeTotemSlots or not next(FC.activeTotemSlots) then return false end
+    local now = GetTime()
+    if not force and now < (FC.nextTotemCheck or 0) then return false end
+    FC.nextTotemCheck = now + 0.2
+
+    local standing, names = {}, {}
+    for slot = 1, 4 do
+        local ok, haveTotem, name, startTime = pcall(GetTotemInfo, slot)
+        if not ok or IsSecret(haveTotem) then return false end
+        if haveTotem == true and (IsSecret(startTime) or startTime ~= 0) then
+            standing[slot] = true
+            if not IsSecret(name) and type(name) == "string" and name ~= "" then names[CleanTotemName(name)] = true end
+        end
+    end
+
+    local dropped = false
+    for slot = 1, 4 do
+        local data = FC.activeTotemSlots[slot]
+        -- A totem that was placed just now may not have been reported yet
+        if data and now - (data.startTime or 0) >= 1 and not standing[slot] and not names[CleanTotemName(data.name)] then
+            FC.activeTotemSlots[slot] = nil
+            if FC.totemPositions then FC.totemPositions[slot] = nil end
+            dropped = true
+        end
+    end
+    return dropped
+end
+
 function FC:GetTotemData(spellName, cleanName)
     if not spellName then return nil end
     local sClean = cleanName or CleanTotemName(spellName)
-    if not sClean:find("totem") then return nil end
+    if not IsTotemName(sClean) then return nil end
 
     local now = GetTime()
     local inCombat = InCombatLockdown and InCombatLockdown()
@@ -4263,6 +4452,8 @@ function FC:GetTotemData(spellName, cleanName)
             end
         end
     end
+
+    if FC:DropDestroyedTotems() then FC:UpdateTotems() end
 
     -- 2. Query from FC.activeTotemSlots (always safe in combat & out of combat)
     if FC.activeTotemSlots then
@@ -4322,8 +4513,7 @@ function FC:GetBaseGCDDuration()
     if class == "ROGUE" then
         return 1.0
     elseif class == "DRUID" then
-        local form = GetShapeshiftForm and GetShapeshiftForm()
-        if form == 3 then -- Cat form
+        if GetDruidForm() == "cat" then
             return 1.0
         end
     end
@@ -4453,7 +4643,7 @@ function FC:GetSpellCooldownDuration(spellID, cleanName)
     if not cleanName then return 0 end
 
     -- 1. Totems: Only specific totems have spell cooldowns (Grounding, Earthbind, Stoneclaw, Mana Tide)
-    if cleanName:find("totem") then
+    if IsTotemName(cleanName) then
         local cName = CleanTotemName(cleanName)
         local totemCDs = {
             ["grounding totem"] = 15,
@@ -4752,7 +4942,7 @@ function FC:GetCooldownData(slotData)
     end
 
     -- Clean up non-cooldown totems from activeCooldowns
-    if cleanName and cleanName:find("totem") then
+    if IsTotemName(cleanName) then
         local dur = FC:GetSpellCooldownDuration(sID, cleanName)
         if dur == 0 then
             if FC.activeCooldowns and FC.activeCooldowns[cleanName] then
@@ -5163,6 +5353,13 @@ function FC:IsSlotOutOfPower(slotData)
     return false, false
 end
 
+-- Buffs with the name of an ability that are not the one its timer is about. Ghostly Strike gives
+-- two: 14278 is only the dodge and always lasts 7 sec, 1329326 is what Garrote or Ambush uses up.
+local SIDE_BUFF_IDS = { [14278] = true, [1227772] = true, [1312152] = true }
+local function IsSideBuff(spellID)
+    return spellID ~= nil and not IsSecret(spellID) and SIDE_BUFF_IDS[spellID] == true
+end
+
 local STANDARD_BUFF_DURATIONS = {
     -- Paladin
     ["seal of righteousness"] = 30,
@@ -5190,7 +5387,7 @@ local STANDARD_BUFF_DURATIONS = {
     -- Warrior
     ["bloodrage"] = 10,
     ["berserker rage"] = 10,
-    ["shield wall"] = 10,
+    ["shield wall"] = 12,
     ["retaliation"] = 15,
     ["recklessness"] = 15,
     ["last stand"] = 20,
@@ -5222,7 +5419,7 @@ local STANDARD_BUFF_DURATIONS = {
     ["vampiric embrace"] = 60,
 
     -- Druid
-    ["barkskin"] = 12,
+    ["barkskin"] = 15,
     ["innervate"] = 20,
     ["tiger's fury"] = 6,
     ["dash"] = 15,
@@ -5296,7 +5493,7 @@ GetPlayerBuffs = function()
     -- 1. Blizzard AuraUtil.ForEachAura (Most reliable modern scanner)
     if AuraUtil and AuraUtil.ForEachAura then
         local okAuraUtil = pcall(AuraUtil.ForEachAura, "player", "HELPFUL", nil, function(aura)
-            if aura and aura.name and not IsSecret(aura.name) then
+            if aura and aura.name and not IsSecret(aura.name) and not IsSideBuff(aura.spellId) then
                 local clean = string.lower((strtrim and strtrim(aura.name)) or aura.name)
                 local dur = (aura.duration and not IsSecret(aura.duration)) and aura.duration or 0
                 local exp = (aura.expirationTime and not IsSecret(aura.expirationTime)) and aura.expirationTime or 0
@@ -5304,7 +5501,7 @@ GetPlayerBuffs = function()
                 local count = (aura.applications and not IsSecret(aura.applications)) and aura.applications or 0
                 local st = (count > 0) and count or nil
                 local instID = aura.auraInstanceID
-                FC:LearnChargeBuffID(clean, aura.spellId)
+                FC:LearnChargeBuffID(clean, aura.spellId, dur)
 
                 if instID then
                     FC.auraInstanceToBuff[instID] = clean
@@ -5353,7 +5550,7 @@ GetPlayerBuffs = function()
             for i = 1, 40 do
                 local okCall, aura = pcall(C_UnitAuras.GetAuraDataByIndex, "player", i, "HELPFUL")
                 if not okCall or not aura then break end
-                if aura.name and not IsSecret(aura.name) then
+                if aura.name and not IsSecret(aura.name) and not IsSideBuff(aura.spellId) then
                     local clean = string.lower((strtrim and strtrim(aura.name)) or aura.name)
                     local dur = (aura.duration and not IsSecret(aura.duration)) and aura.duration or 0
                     local exp = (aura.expirationTime and not IsSecret(aura.expirationTime)) and aura.expirationTime or 0
@@ -5361,7 +5558,7 @@ GetPlayerBuffs = function()
                     local count = (aura.applications and not IsSecret(aura.applications)) and aura.applications or 0
                     local st = (count > 0) and count or nil
                     local instID = aura.auraInstanceID
-                    FC:LearnChargeBuffID(clean, aura.spellId)
+                    FC:LearnChargeBuffID(clean, aura.spellId, dur)
                     if instID then
                         FC.auraInstanceToBuff[instID] = clean
                         FC.buffToAuraInstance[clean] = instID
@@ -5576,6 +5773,74 @@ end
 
 local MAX_SWAP_SLOTS = 5
 
+-- ============================================================================
+-- Dragging from the game's action bars
+-- Picking an ability up empties its button, and the game does not say which one it was.
+-- We remember it, so the ability can go back after it was dropped on the HUD.
+-- ============================================================================
+do
+    local held = nil    -- what the cursor carries, and since when
+    local emptied = nil -- the last button that became empty, and when
+
+    local function CursorKey()
+        local kind, a, b, c = GetCursorInfo()
+        if not kind then return nil end
+        return table.concat({ tostring(kind), tostring(a), tostring(b), tostring(c) }, ":")
+    end
+
+    local function NoteCursor()
+        local key = CursorKey()
+        if not key then
+            held, emptied = nil, nil -- put down or thrown away
+        elseif not held or held.key ~= key then
+            held = { key = key, at = GetTime() }
+        end
+    end
+
+    local function NoteButton(slot)
+        if type(slot) == "number" and slot > 0 and HasAction and not HasAction(slot) then
+            emptied = { slot = slot, at = GetTime() }
+        end
+    end
+
+    -- The button the carried ability was dragged from, if it still is empty
+    local function GetOriginButton()
+        if not held or not emptied or held.key ~= CursorKey() then return nil end
+        if math.abs(held.at - emptied.at) > 0.5 or HasAction(emptied.slot) then return nil end
+        return emptied.slot
+    end
+
+    local watcher = CreateFrame("Frame")
+    pcall(watcher.RegisterEvent, watcher, "CURSOR_CHANGED")
+    pcall(watcher.RegisterEvent, watcher, "ACTIONBAR_SLOT_CHANGED")
+    watcher:SetScript("OnEvent", function(_, event, slot)
+        if event == "CURSOR_CHANGED" then NoteCursor() else NoteButton(slot) end
+    end)
+    if hooksecurefunc and PickupAction then
+        hooksecurefunc("PickupAction", function(slot)
+            NoteCursor()
+            if held then NoteButton(slot) end
+        end)
+    end
+
+    -- Bars cannot be changed by addons in combat: taking the ability would lose it
+    function FC:CanTakeCursor()
+        if GetOriginButton() and InCombatLockdown and InCombatLockdown() then
+            print("|cff00ccff[ForeverClasses]|r In combat this would remove it from your action bar. Put it back there and try again after the fight.")
+            return false
+        end
+        return true
+    end
+
+    -- Empties the cursor; an ability from an action bar goes back to its button
+    function FC:ReleaseCursor()
+        local slot = GetOriginButton()
+        if slot and PlaceAction then pcall(PlaceAction, slot) end
+        ClearCursor()
+        held, emptied = nil, nil
+    end
+end
+
 function FC:GetCursorSlotData()
     local cType, id, subType, spellID = GetCursorInfo()
     if not cType then return nil end
@@ -5709,8 +5974,8 @@ end
 function FC:HandleSlotDrop(slotIndex)
     if not slotIndex or slotIndex < 1 or slotIndex > (MAX_COOLDOWN_SLOTS or 7) then return end
     local slotData = FC:GetCursorSlotData()
-    if slotData then
-        ClearCursor()
+    if slotData and FC:CanTakeCursor() then
+        FC:ReleaseCursor()
         local slots = FC.GetCooldownSlots and FC:GetCooldownSlots() or ForeverClassesDB.cooldownSlots
         if not slots then
             slots = {}
@@ -5770,9 +6035,9 @@ end
 function FC:HandleSwapSlotDrop(mainSlotIndex, swapIndex)
     if not mainSlotIndex or mainSlotIndex < 1 or mainSlotIndex > (MAX_COOLDOWN_SLOTS or 7) then return end
     local slotData = FC:GetCursorSlotData()
-    if not slotData then return end
+    if not slotData or not FC:CanTakeCursor() then return end
 
-    ClearCursor()
+    FC:ReleaseCursor()
     local swapSlots = FC:GetCooldownSwapSlots(mainSlotIndex)
     if not swapSlots then
         swapSlots = {}
@@ -6141,6 +6406,7 @@ function FC:RefreshFlyout(mainSlotIndex)
     local flyoutWidth = mainW
     local flyoutHeight = topTabH + (totalDisplay * btnSize) + ((totalDisplay - 1) * gap) + (pad * 2) + 2
 
+    FC.FlyoutBar:SetScale(FC:GetHudScale()) -- not a part of the HUD frame, so it needs the size too
     FC.FlyoutBar:SetSize(flyoutWidth, flyoutHeight)
     FC.FlyoutBar:ClearAllPoints()
     FC.FlyoutBar:SetPoint("BOTTOM", mainBtn, "TOP", 0, 0)
@@ -6263,9 +6529,11 @@ function FC:PlayCooldownReadyPulse(btn)
 end
 
 -- ============================================================================
--- Buffs with charges: drawn by the game itself
--- Addons cannot read buff charges in combat, so for these buffs the game fills in
--- the icon, timer and charges. Nothing here reads or guesses a number.
+-- Buffs on you: drawn by the game itself
+-- Addons cannot read charges in combat, or see that a buff ended early. For these buffs
+-- the game fills in the icon, timer and charges. Nothing here reads or guesses a number.
+-- The ids are those of the buff, which can differ from the id of the ability.
+-- Death Wish is missing on purpose: the game counts it as a debuff.
 -- ============================================================================
 local CHARGE_BUFF_IDS = {
     ["lightning shield"] = { 324, 325, 905, 945, 8134, 10431, 10432, 432143, 432144, 432145, 432146, 432147, 432148, 432149 },
@@ -6274,9 +6542,97 @@ local CHARGE_BUFF_IDS = {
     ["inner fire"] = { 588, 7128, 602, 1006, 10951, 10952 },
     ["shield block"] = { 2565 },
     ["sweeping strikes"] = { 12292 },
+    ["power word: shield"] = { 17, 592, 600, 3747, 6065, 6066, 10898, 10899, 10900, 10901 },
+    ["ice barrier"] = { 11426, 13031, 13032, 13033 },
+    ["mana shield"] = { 1463, 8494, 8495, 10191, 10192, 10193 },
+    ["shadow ward"] = { 6229, 11739, 11740, 28610 },
+    ["sacrifice"] = { 7812, 19438, 19440, 19441, 19442, 19443 },
+    ["divine protection"] = { 498, 5573 },
+    ["blessing of protection"] = { 1022, 5599, 10278 },
+    ["ghostly strike"] = { 1329326 },
+    ["shank"] = { 1329285 }, -- from the Boot Knife talent: the next finisher costs less Energy
+    -- Gone with the next spell, so only the game knows how long they stay
+    ["inner focus"] = { 14751 },
+    ["nature's swiftness"] = { 16188, 17116 },
+    ["combustion"] = { 11129, 28682 },
+    ["elemental mastery"] = { 16166 },
+    ["presence of mind"] = { 12043 },
+    ["cold blood"] = { 14177 },
+    -- Can go on a friend without targeting them, and only the game knows on whom
+    ["renew"] = { 139, 6074, 6075, 6076, 6077, 6078, 10927, 10928, 10929, 25315 },
+    ["innervate"] = { 29166 },
+    ["blessing of freedom"] = { 1044 },
+    ["blessing of sacrifice"] = { 6940, 20729 },
+    ["battle shout"] = { 6673, 5242, 6192, 11549, 11550, 11551, 25289 },
+    -- Can end before their time: used up by blocks or hits, clicked off, left with a form, purged
+    ["sprint"] = { 2983, 8696, 11305 },
+    ["evasion"] = { 5277, 26669 },
+    ["blade flurry"] = { 13877 },
+    ["adrenaline rush"] = { 13750 },
+    ["slice and dice"] = { 5171, 6774 },
+    ["bloodrage"] = { 29131 },
+    ["berserker rage"] = { 18499 },
+    ["shield wall"] = { 871 },
+    ["retaliation"] = { 20230 },
+    ["recklessness"] = { 1719 },
+    ["last stand"] = { 12975, 12976 },
+    ["holy shield"] = { 20925, 20927, 20928 },
+    ["divine shield"] = { 642, 1020 },
+    ["seal of righteousness"] = { 20154, 21084, 20287, 20288, 20289, 20290, 20291, 20292, 20293 },
+    ["seal of the crusader"] = { 21082, 20162, 20305, 20306, 20307, 20308 },
+    ["seal of command"] = { 20375, 20915, 20918, 20919, 20920 },
+    ["seal of wisdom"] = { 20166, 20356, 20357 },
+    ["seal of light"] = { 20165, 20347, 20348, 20349 },
+    ["seal of justice"] = { 20164 },
+    ["seal of fury"] = { 1311649, 1311656, 20163, 20419, 20421, 20422, 20423 },
+    ["ice block"] = { 11958 },
+    ["arcane power"] = { 12042 },
+    ["fade"] = { 586, 9578, 9579, 9592, 10941, 10942 },
+    ["barkskin"] = { 22812 },
+    ["tiger's fury"] = { 5217, 6793, 9845, 9846, 1289238 },
+    ["dash"] = { 1850, 9821 },
+    ["frenzied regeneration"] = { 22842, 22895, 22896 },
+    ["rapid fire"] = { 3045 },
+    ["bestial wrath"] = { 19574 },
+    ["deterrence"] = { 19263 },
 }
+-- If the game's display is not available, no buff time beats one that runs on after the buff is used up
+local ONE_USE_BUFFS = { ["inner focus"] = true, ["nature's swiftness"] = true, ["combustion"] = true, ["elemental mastery"] = true, ["presence of mind"] = true, ["cold blood"] = true }
+-- Can come from your pet or another player, and count for you all the same
+local ANY_CASTER_BUFFS = { ["power word: shield"] = true, ["battle shout"] = true, ["sacrifice"] = true, ["blessing of protection"] = true }
 FC.CHARGE_BUFF_IDS = CHARGE_BUFF_IDS
-local CHARGE_BUFF_CLASSES = { SHAMAN = true, PRIEST = true, WARRIOR = true }
+
+-- An attack can miss, so using it proves nothing. Its buff on you is only ever shown when
+-- the game says it is there, never started from the cast like Sprint or Evasion.
+local attackSpells = {}
+local function IsAttackSpell(cleanName, spellID)
+    if cleanName == "ghostly strike" then return true end
+    if not spellID or IsSecret(spellID) then return false end
+    local known = attackSpells[spellID]
+    if known == nil and C_Spell and C_Spell.IsSpellHarmful then
+        local ok, harmful = pcall(C_Spell.IsSpellHarmful, spellID)
+        if ok and not IsSecret(harmful) and type(harmful) == "boolean" then
+            known = harmful
+            attackSpells[spellID] = harmful
+        end
+    end
+    return known or false
+end
+
+-- The game names the target when a spell is sent, also for mouseover and party frame casts
+local function WasCastOnSomeoneElse(spellID)
+    local sent = FC.lastSentCast
+    if not sent or not spellID or sent.spellID ~= spellID then return false end
+    local name, me = sent.target, UnitName("player")
+    if IsSecret(me) or type(me) ~= "string" or me == "" then return false end
+    if name == me or name:sub(1, #me + 1) == me .. "-" then return false end
+    -- With an enemy targeted, a helpful spell goes to you
+    if UnitExists("target") and UnitCanAssist and not UnitCanAssist("player", "target") then
+        local targetName = UnitName("target")
+        if IsSecret(targetName) or targetName == name then return false end
+    end
+    return true
+end
 
 local function ChargeBuffFilters(buff)
     local ids = {}
@@ -6292,51 +6648,83 @@ local function ChargeFont(name, r, g, b)
     return font
 end
 
-function FC:SetChargeFontSizes(timeSize, countSize)
+function FC:SetChargeFontSizes(timeSize, countSize, slotSize)
     FC.chargeTimeSize, FC.chargeCountSize = timeSize or FC.chargeTimeSize or 12, countSize or FC.chargeCountSize or 10
     local path = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF"
     FC.chargeTimeFont = FC.chargeTimeFont or ChargeFont("ForeverClassesChargeTimeFont", 1.0, 0.88, 0.2)
     FC.chargeCountFont = FC.chargeCountFont or ChargeFont("ForeverClassesChargeCountFont", 1, 1, 1)
+    FC.debuffTimeFont = FC.debuffTimeFont or ChargeFont("ForeverClassesDebuffTimeFont", 1.0, 0.72, 0.60)
+    FC.debuffStripFont = FC.debuffStripFont or ChargeFont("ForeverClassesDebuffStripFont", 1.0, 0.72, 0.60)
+    slotSize = slotSize or 40
+    FC.debuffStripSize = math.max(8, math.floor(slotSize * 0.25))
+    FC.debuffStripHeight = math.max(10, math.floor(slotSize * 0.30))
+    if FC.debuffTimeFont then FC.debuffTimeFont:SetFont(path, FC.chargeTimeSize, "OUTLINE") end
+    if FC.debuffStripFont then FC.debuffStripFont:SetFont(path, FC.debuffStripSize, "OUTLINE") end
+    for _, btn in ipairs(FC.CooldownBar and FC.CooldownBar.slots or {}) do
+        for _, overlay in pairs(btn.debuffOverlays or {}) do
+            if overlay.isStrip and overlay.holder then overlay.holder:SetHeight(FC.debuffStripHeight) end
+        end
+    end
     if FC.chargeTimeFont then FC.chargeTimeFont:SetFont(path, FC.chargeTimeSize, "OUTLINE") end
     if FC.chargeCountFont then FC.chargeCountFont:SetFont(path, FC.chargeCountSize, "OUTLINE") end
 end
 
 -- Without a formatter the game leaves the text empty at exactly 1 charge
-local function CreateChargeFormatter()
+local function CreateChargeFormatter(minCount)
     local formatter = C_StringUtil.CreateNumericRuleFormatter()
     formatter:SetBreakpoints({
         { threshold = 0, format = "" },
-        { threshold = 1, format = "%d" },
+        { threshold = minCount, format = "%d" },
     })
     return formatter
 end
 
+-- Gold for buffs on you, coral for your debuffs on the target
+local CHARGE_LOOK = { edge = { 1.00, 0.82, 0.00 }, text = { 1.0, 0.88, 0.2 }, font = "chargeTimeFont", minCount = 1 }
+local DEBUFF_LOOK = { edge = { 1.00, 0.38, 0.28 }, text = { 1.0, 0.72, 0.60 }, font = "debuffTimeFont", minCount = 2 }
+-- Only a small timer along the top, so the cooldown below it stays readable
+local DEBUFF_STRIP_LOOK = { edge = DEBUFF_LOOK.edge, text = DEBUFF_LOOK.text, font = "debuffStripFont", minCount = 2, strip = true }
+
 -- Runs once, when the game creates its button; it can be off limits afterwards
-local function BuildChargeButton(button, container)
-    button:SetAllPoints(container)
+local function BuildChargeButton(button, container, look)
+    if look.size then
+        button:SetSize(look.size, look.size) -- in a row, which the game lays out itself
+    else
+        button:SetAllPoints(container)
+    end
     button:EnableMouse(false) -- clicks and tooltips stay with our own slot
 
-    local icon = button:CreateTexture(nil, "BACKGROUND")
-    icon:SetAllPoints(button)
-    icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-    button:SetIcon(icon)
+    local cooldown
+    if look.strip then
+        local shade = button:CreateTexture(nil, "BACKGROUND")
+        shade:SetAllPoints(button)
+        shade:SetColorTexture(0, 0, 0, 0.80)
+    else
+        local icon = button:CreateTexture(nil, "BACKGROUND")
+        icon:SetAllPoints(button)
+        icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        button:SetIcon(icon)
 
-    local cooldown = CreateFrame("Cooldown", nil, button, "CooldownFrameTemplate")
-    cooldown:SetAllPoints(button)
-    cooldown:SetReverse(false)
-    cooldown:SetDrawEdge(true)
-    cooldown:SetHideCountdownNumbers(true)
-    pcall(cooldown.SetUseAuraDisplayTime, cooldown, true)
-    button:SetDurationCooldown(cooldown)
+        cooldown = CreateFrame("Cooldown", nil, button, "CooldownFrameTemplate")
+        cooldown:SetAllPoints(button)
+        -- No clock shadow: the icon stays bright while the buff or debuff is up.
+        -- The frame is only a spare for the time, see below.
+        cooldown:SetDrawSwipe(false)
+        cooldown:SetDrawEdge(false)
+        pcall(cooldown.SetDrawBling, cooldown, false)
+        cooldown:SetHideCountdownNumbers(true)
+        pcall(cooldown.SetUseAuraDisplayTime, cooldown, true)
+        button:SetDurationCooldown(cooldown)
+    end
 
     local top = CreateFrame("Frame", nil, button)
     top:SetAllPoints(button)
-    top:SetFrameLevel(cooldown:GetFrameLevel() + 1)
+    top:SetFrameLevel((cooldown or button):GetFrameLevel() + 1)
     top:EnableMouse(false)
 
-    for _, side in ipairs({ "TOP", "BOTTOM", "LEFT", "RIGHT" }) do
+    for _, side in ipairs(look.strip and { "BOTTOM" } or { "TOP", "BOTTOM", "LEFT", "RIGHT" }) do
         local edge = top:CreateTexture(nil, "ARTWORK")
-        edge:SetColorTexture(1.00, 0.82, 0.00, 1.0)
+        edge:SetColorTexture(look.edge[1], look.edge[2], look.edge[3], 1.0)
         if side == "TOP" or side == "BOTTOM" then
             edge:SetPoint(side .. "LEFT", top, side .. "LEFT", 0, 0)
             edge:SetPoint(side .. "RIGHT", top, side .. "RIGHT", 0, 0)
@@ -6355,22 +6743,22 @@ local function BuildChargeButton(button, container)
         return text
     end
 
-    local timeText = NewText(FC.chargeTimeFont, FC.chargeTimeSize, 1.0, 0.88, 0.2)
-    timeText:SetPoint("CENTER", top, "CENTER", 0, 0)
-    if not pcall(button.SetDurationText, button, timeText, { textFormatter = GetNativeTextFormatter() or nil }) then
+    local timeText = NewText(FC[look.font], look.strip and FC.debuffStripSize or FC.chargeTimeSize, look.text[1], look.text[2], look.text[3])
+    timeText:SetPoint("CENTER", top, "CENTER", 0, look.timeY or 0)
+    if not pcall(button.SetDurationText, button, timeText, { textFormatter = GetNativeTextFormatter() or nil }) and cooldown then
         cooldown:SetHideCountdownNumbers(false)
     end
 
-    local chargeText = NewText(FC.chargeCountFont, FC.chargeCountSize, 1, 1, 1)
-    chargeText:SetPoint("BOTTOMRIGHT", top, "BOTTOMRIGHT", -1, 1)
-    button:SetApplicationCount(chargeText, { formatter = CreateChargeFormatter() })
+    local chargeText = NewText(FC[look.countFont or "chargeCountFont"], FC.chargeCountSize, 1, 1, 1)
+    chargeText:SetPoint("BOTTOMRIGHT", top, "BOTTOMRIGHT", look.countX or -1, look.countY or 1)
+    button:SetApplicationCount(chargeText, { formatter = CreateChargeFormatter(look.minCount) })
 end
 
--- One display per slot and buff. "holder" is a plain frame of ours, so it can be
+-- One display per slot and spell. "holder" is a plain frame of ours, so it can be
 -- shown and hidden in combat even while the game's frames inside it are locked.
-local function GetChargeOverlay(btn, buff)
-    btn.chargeOverlays = btn.chargeOverlays or {}
-    local overlay = btn.chargeOverlays[buff]
+-- "spec" says what to show: unit, filter, filters (spell ids) and look.
+local function GetAuraOverlay(btn, overlays, key, spec)
+    local overlay = overlays[key]
     if overlay and (overlay.ready or overlay.failures >= 3) then return overlay end
     local now = GetTime()
     if overlay and now < overlay.retryAt then return overlay end
@@ -6378,12 +6766,19 @@ local function GetChargeOverlay(btn, buff)
 
     if not overlay then
         overlay = { failures = 0, retryAt = 0 }
-        btn.chargeOverlays[buff] = overlay
+        overlays[key] = overlay
     end
     if not FC.chargeTimeSize then FC:SetChargeFontSizes() end
 
     local holder = CreateFrame("Frame", nil, btn)
-    holder:SetAllPoints(btn)
+    if spec.look.strip then
+        overlay.isStrip = true
+        holder:SetPoint("TOPLEFT", btn, "TOPLEFT", 0, 0)
+        holder:SetPoint("TOPRIGHT", btn, "TOPRIGHT", 0, 0)
+        holder:SetHeight(FC.debuffStripHeight)
+    else
+        holder:SetAllPoints(btn)
+    end
     holder:SetFrameLevel(btn:GetFrameLevel() + 11) -- above the slot's texts, below the ready flash
     holder:EnableMouse(false)
     holder:Hide()
@@ -6394,11 +6789,11 @@ local function GetChargeOverlay(btn, buff)
         container:SetAllPoints(holder)
         container:SetFrameLevel(holder:GetFrameLevel())
         pcall(container.EnableMouse, container, false)
-        container:AddAuraSlot("Charges", "HELPFUL|PLAYER", {
-            candidateFilters = ChargeBuffFilters(buff),
-            initializeFrame = function(button) BuildChargeButton(button, container) end,
+        container:AddAuraSlot("Charges", spec.filter, {
+            candidateFilters = spec.filters,
+            initializeFrame = function(button) BuildChargeButton(button, container, spec.look) end,
         })
-        container:SetUnit("player")
+        container:SetUnit(spec.unit)
         container:SetEnabled(true)
         overlay.container = container
     end)
@@ -6408,44 +6803,350 @@ local function GetChargeOverlay(btn, buff)
         overlay.retryAt = now + 5
         -- A refusal in combat is expected, so it does not use up the attempts
         if not (InCombatLockdown and InCombatLockdown()) then overlay.failures = overlay.failures + 1 end
-        FC:Log("ERROR", "Charge display for %s refused: %s", buff, tostring(err))
+        FC:Log("ERROR", "Aura display for %s refused: %s", key, tostring(err))
     end
     return overlay
 end
 
--- Shows the right display on a slot, or none. Returns true while the game draws it.
-function FC:UpdateChargeOverlay(btn, cleanName)
-    local buff = CHARGE_BUFF_IDS[cleanName or ""] and cleanName or nil
-    local overlay = buff and GetChargeOverlay(btn, buff) or nil
-    for _, other in pairs(btn.chargeOverlays or {}) do
+local function GetChargeOverlay(btn, buff)
+    btn.chargeOverlays = btn.chargeOverlays or {}
+    return GetAuraOverlay(btn, btn.chargeOverlays, buff, {
+        unit = "player",
+        filter = ANY_CASTER_BUFFS[buff] and "HELPFUL" or "HELPFUL|PLAYER",
+        filters = ChargeBuffFilters(buff),
+        look = CHARGE_LOOK,
+    })
+end
+
+local function ShowOnlyOverlay(overlays, overlay)
+    for _, other in pairs(overlays or {}) do
         if other.holder and other.shown ~= (other == overlay) then
             other.shown = (other == overlay)
             other.holder:SetShown(other.shown)
         end
     end
+end
+
+local checkedRanks = {}
+
+-- Shows the right display on a slot, or none. Returns true while the game draws it.
+function FC:UpdateChargeOverlay(btn, cleanName)
+    local buff = CHARGE_BUFF_IDS[cleanName or ""] and cleanName or nil
+    -- Your own rank belongs to it, also when it is missing from the list
+    local rank = buff and FC.highestRankBySpellName and FC.highestRankBySpellName[buff]
+    if rank and checkedRanks[buff] ~= rank then
+        checkedRanks[buff] = rank
+        FC:LearnChargeBuffID(buff, rank)
+    end
+    local overlay = buff and GetChargeOverlay(btn, buff) or nil
+    ShowOnlyOverlay(btn.chargeOverlays, overlay)
     return (overlay and overlay.ready) and true or false
 end
 
--- Builds displays ahead of time for charge buffs waiting in a quick-swap drawer,
+-- ============================================================================
+-- Your debuffs on the target, shown on the ability that puts them there
+-- Drawn by the game like the buffs above, so they stay right in combat.
+-- ============================================================================
+-- All ranks of the usual debuffs (rank data: talentsforever.com, CC BY 4.0). Any other
+-- attack is followed by its own spell id, so new abilities need no entry here.
+local DEBUFF_IDS = {
+    ["bash"] = { 5211, 6798, 8983 },
+    ["demoralizing roar"] = { 99, 1735, 9490, 9747, 9898 },
+    ["entangling roots"] = { 339, 1062, 5195, 5196, 9852, 9853 },
+    ["faerie fire"] = { 770, 778, 9749, 9907 },
+    ["hibernate"] = { 2637, 18657, 18658 },
+    ["insect swarm"] = { 5570, 24974, 24975, 24976, 24977 },
+    ["lacerate"] = { 414644, 1235826, 1235827, 24118, 24119, 24120, 1299332 },
+    ["moonfire"] = { 8921, 8924, 8925, 8926, 8927, 8928, 8929, 9833, 9834, 9835 },
+    ["pounce"] = { 9005, 9823, 9827 },
+    ["rake"] = { 1822, 1823, 1824, 9904 },
+    ["rip"] = { 1079, 9492, 9493, 9752, 9894, 9896 },
+    ["concussive shot"] = { 5116 },
+    ["counterattack"] = { 19306, 1242634, 20909, 20910 },
+    ["hunter's mark"] = { 1130, 14323, 14324, 14325 },
+    ["scare beast"] = { 1513, 14326, 14327 },
+    ["scatter shot"] = { 19503 },
+    ["scorpid sting"] = { 3043 },
+    ["serpent sting"] = { 1978, 13549, 13550, 13551, 13552, 13553, 13554, 13555, 25295 },
+    ["viper sting"] = { 3034, 14279, 14280 },
+    ["wing clip"] = { 2974, 14267, 14268 },
+    ["blast wave"] = { 11113, 13018, 13019, 13020, 13021 },
+    ["cone of cold"] = { 120, 8492, 10159, 10160, 10161 },
+    ["frost nova"] = { 122, 865, 6131, 10230 },
+    ["frostbolt"] = { 116, 205, 837, 7322, 8406, 8407, 8408, 10179, 10180, 10181, 25304 },
+    ["fireball"] = { 133, 143, 145, 3140, 8400, 8401, 8402, 10148, 10149, 10150, 10151, 25306 },
+    ["polymorph"] = { 118, 12824, 12825, 12826 },
+    ["pyroblast"] = { 11366, 12505, 12522, 12523, 12524, 12525, 12526, 18809 },
+    ["flamestrike"] = { 2120, 2121, 8422, 8423, 10215, 10216 },
+    ["frostfire bolt"] = { 401502, 1237312, 1237313 },
+    ["hammer of justice"] = { 853, 5588, 5589, 10308 },
+    ["repentance"] = { 20066 },
+    ["turn undead"] = { 2878, 5627, 10326 },
+    ["devouring plague"] = { 2944, 19276, 19277, 19278, 19279, 19280 },
+    ["hex of weakness"] = { 9035, 19281, 19282, 19283, 19284, 19285 },
+    ["holy fire"] = { 14914, 15262, 15263, 15264, 15265, 15266, 15267, 15261 },
+    ["mind control"] = { 605, 10911, 10912 },
+    ["mind flay"] = { 15407, 17311, 17312, 17313, 17314, 18807 },
+    ["mind soothe"] = { 453, 8192, 10953 },
+    ["psychic scream"] = { 8122, 8124, 10888, 10890 },
+    ["shackle undead"] = { 9484, 9485, 10955 },
+    ["shadow word: pain"] = { 589, 594, 970, 992, 2767, 10892, 10893, 10894 },
+    ["silence"] = { 15487 },
+    ["starshards"] = { 10797, 19296, 19299, 19302, 19303, 19304, 19305 },
+    ["vampiric embrace"] = { 15286 },
+    ["blind"] = { 2094 },
+    ["cheap shot"] = { 1833 },
+    ["expose armor"] = { 8647, 8649, 8650, 11197, 11198 },
+    ["garrote"] = { 703, 8631, 8632, 8633, 11289, 11290 },
+    ["gouge"] = { 1776, 1777, 8629, 11285, 11286 },
+    ["hemorrhage"] = { 16511 },
+    ["kidney shot"] = { 408, 8643 },
+    ["riposte"] = { 14251 },
+    ["rupture"] = { 1943, 8639, 8640, 11273, 11274, 11275 },
+    ["sap"] = { 6770, 2070, 11297 },
+    ["flame shock"] = { 8050, 8052, 8053, 10447, 10448, 29228 },
+    ["frost shock"] = { 8056, 8058, 10472, 10473 },
+    ["stormstrike"] = { 17364 },
+    ["bane of agony"] = { 980, 1014, 6217, 11711, 11712, 11713 },
+    ["bane of doom"] = { 603 },
+    ["bane of havoc"] = { 1225228 },
+    ["banish"] = { 710, 18647 },
+    ["corruption"] = { 172, 6222, 6223, 7648, 11671, 11672, 25311 },
+    ["curse of exhaustion"] = { 18223 },
+    ["curse of recklessness"] = { 704, 7658, 7659, 11717 },
+    ["curse of tongues"] = { 1714, 11719 },
+    ["curse of weakness"] = { 702, 1108, 6205, 7646, 11707, 11708 },
+    ["curse of the elements"] = { 440892, 1311676, 1311677, 1311680 },
+    ["death coil"] = { 6789, 17925, 17926 },
+    ["drain life"] = { 689, 699, 709, 7651, 11699, 11700 },
+    ["drain mana"] = { 5138, 6226, 11703, 11704 },
+    ["drain soul"] = { 1120, 8288, 8289, 11675 },
+    ["fear"] = { 5782, 6213, 6215 },
+    ["howl of terror"] = { 5484, 17928 },
+    ["immolate"] = { 348, 707, 1094, 2941, 11665, 11667, 11668, 25309 },
+    ["shadowburn"] = { 17877, 18867, 18868, 18869, 18870, 18871 },
+    ["siphon life"] = { 18265, 18879, 18880, 18881 },
+    ["concussion blow"] = { 12809 },
+    ["demoralizing shout"] = { 1160, 6190, 11554, 11555, 11556 },
+    ["disarm"] = { 676 },
+    ["hamstring"] = { 1715, 7372, 7373 },
+    ["intimidating shout"] = { 5246 },
+    ["mortal strike"] = { 12294, 21551, 21552, 21553 },
+    ["piercing howl"] = { 12323 },
+    ["rend"] = { 772, 6546, 6547, 6548, 11572, 11573, 11574 },
+    ["sunder armor"] = { 7386, 7405, 8380, 11596, 11597 },
+    ["thunder clap"] = { 6343, 8198, 8204, 8205, 11580, 11581 },
+    -- These leave a debuff with a different id than the spell
+    ["judgement"] = { 20184, 20185, 20344, 20345, 20346, 20186, 20354, 20355, 21183, 20188, 20300, 20301, 20302, 20303 },
+    ["freezing trap"] = { 3355, 14308, 14309 },
+}
+local DEBUFF_NAME_BY_ID = {} -- for clients in other languages
+for name, ids in pairs(DEBUFF_IDS) do
+    for _, id in ipairs(ids) do DEBUFF_NAME_BY_ID[id] = name end
+end
+-- The debuff can last as long as the cooldown or longer, so both have to be visible
+local DEBUFF_ALWAYS_STRIP = { ["judgement"] = true, ["freezing trap"] = true }
+local debuffSpecs = {}
+
+-- What to look for on the target for this slot, or nil when the ability is no attack
+local function GetDebuffSpec(slotData)
+    if type(slotData) ~= "table" or slotData.type ~= "spell" or not slotData.id then return nil end
+    local id = slotData.id
+    local spec = debuffSpecs[id]
+    if spec ~= nil then return spec or nil end
+
+    local name = DEBUFF_NAME_BY_ID[id] or slotData.cleanName or (type(slotData.name) == "string" and string.lower(slotData.name)) or ""
+    local known = DEBUFF_IDS[name]
+    if not known then
+        if not (C_Spell and C_Spell.IsSpellHarmful) then return nil end
+        local ok, harmful = pcall(C_Spell.IsSpellHarmful, id)
+        if not ok or IsSecret(harmful) or type(harmful) ~= "boolean" then return nil end
+        if not harmful then
+            debuffSpecs[id] = false
+            return nil
+        end
+    end
+
+    local ids = { [id] = true }
+    for _, rank in ipairs(known or {}) do ids[rank] = true end
+    -- A short cooldown runs out under the debuff: keep it readable and put the debuff in a strip.
+    -- Otherwise the debuff comes first and the cooldown after it, the same as with buffs.
+    local base = FC:GetSpellCooldownDuration(id, name)
+    if IsSecret(base) or type(base) ~= "number" then base = 0 end
+    local strip = DEBUFF_ALWAYS_STRIP[name] or (base > 1.5 and base < 10)
+    spec = {
+        key = name .. ":" .. id,
+        unit = "target",
+        filter = "HARMFUL|PLAYER",
+        filters = { includeSpellIDs = ids },
+        look = strip and DEBUFF_STRIP_LOOK or DEBUFF_LOOK,
+    }
+    debuffSpecs[id] = spec
+    return spec
+end
+
+function FC:UpdateDebuffOverlay(btn, slotData)
+    local spec = slotData and ForeverClassesDB and ForeverClassesDB.targetDebuffs ~= false and GetDebuffSpec(slotData) or nil
+    local overlay
+    if spec then
+        btn.debuffOverlays = btn.debuffOverlays or {}
+        overlay = GetAuraOverlay(btn, btn.debuffOverlays, spec.key, spec)
+    end
+    ShowOnlyOverlay(btn.debuffOverlays, overlay)
+end
+
+-- ============================================================================
+-- Rogue, to the left of the HUD
+-- Deadly Poison on the target: no ability on the bar puts it up, and its stacks matter.
+-- Above it Sprint and Evasion, so they need no ability slot to be followed.
+-- ============================================================================
+local LEFT_ICON_SIZE, LEFT_ICON_GAP = 30, 4
+FC.LEFT_ICON_SIZE, FC.LEFT_ICON_GAP = LEFT_ICON_SIZE, LEFT_ICON_GAP -- for the settings preview
+local DEADLY_POISON_LOOK = {
+    edge = DEBUFF_LOOK.edge, text = DEBUFF_LOOK.text, font = "leftTimeFont", timeY = 3,
+    countFont = "leftCountFont", countX = 4, countY = -4, minCount = 1, -- large, and clear of the time
+}
+local DEADLY_POISON_IDS = {}
+for _, id in ipairs({ 2818, 2819, 11353, 11354, 25349, 434312, 434313, 434314, 434315, 434316 }) do DEADLY_POISON_IDS[id] = true end
+
+local LEFT_BUFF_LOOK = {
+    size = LEFT_ICON_SIZE, edge = CHARGE_LOOK.edge, text = CHARGE_LOOK.text, font = "leftTimeFont",
+    countFont = "leftCountFont", minCount = 2,
+}
+local LEFT_BUFF_IDS = {
+    [2983] = true, [8696] = true, [11305] = true, -- Sprint
+    [5277] = true, [26669] = true,                -- Evasion
+}
+local MAX_LEFT_BUFFS = 2
+
+-- A row, so that the only one running is always next to the HUD
+local function BuildLeftBuffs(holder)
+    local sortMethods = _G.AuraContainerSortMethod or (Enum and Enum.AuraContainerSortMethod) or {}
+    local directions = _G.AuraContainerSortDirection or (Enum and Enum.AuraContainerSortDirection) or {}
+    local flow = _G.AnchorUtil and _G.AnchorUtil.FlowDirection or {}
+    local lineSize = MAX_LEFT_BUFFS * (LEFT_ICON_SIZE + LEFT_ICON_GAP)
+
+    local container = CreateFrame("AuraContainer", nil, holder, "CustomAuraContainerTemplate")
+    container:SetEnabled(false)
+    container:SetSize(lineSize, LEFT_ICON_SIZE)
+    container:SetPoint("RIGHT", holder, "RIGHT", 0, 0)
+    pcall(container.EnableMouse, container, false)
+    container:AddAuraGroup("Buffs", "HELPFUL|PLAYER", {
+        maxFrameCount = MAX_LEFT_BUFFS,
+        sortMethod = sortMethods.AuraInstanceIDOnly or sortMethods.Default or 0, -- in the order they were used
+        sortDirection = directions.Normal or 0,
+        candidateFilters = { includeSpellIDs = LEFT_BUFF_IDS },
+        layout = {
+            elementSpacing = LEFT_ICON_GAP, lineSpacing = LEFT_ICON_GAP,
+            elementWidth = LEFT_ICON_SIZE, elementHeight = LEFT_ICON_SIZE,
+        },
+        initializeFrame = function(button) BuildChargeButton(button, container, LEFT_BUFF_LOOK) end,
+    })
+    container:SetFlowLayoutAnchorPoint("RIGHT")
+    container:SetFlowLayoutGrowthDirection(flow.Left or 0, flow.Down or 2)
+    container:SetFlowLayoutMaximumLineSize(lineSize)
+    container:SetUnit("player")
+    container:SetEnabled(true)
+end
+
+local function UpdateLeftBuffs(display, enabled)
+    if display.buffs then
+        display.buffs:SetShown(enabled)
+        return
+    end
+    if not enabled or (display.buffFailures or 0) >= 3 then return end
+    if not (C_XMLUtil and C_XMLUtil.GetTemplateInfo and C_XMLUtil.GetTemplateInfo("CustomAuraContainerTemplate")) then return end
+
+    local holder = CreateFrame("Frame", nil, display)
+    holder:SetSize(MAX_LEFT_BUFFS * (LEFT_ICON_SIZE + LEFT_ICON_GAP), LEFT_ICON_SIZE)
+    holder:SetPoint("BOTTOMRIGHT", display, "TOPRIGHT", 0, LEFT_ICON_GAP)
+    holder:EnableMouse(false)
+    local ok, err = pcall(BuildLeftBuffs, holder)
+    if ok then
+        display.buffs = holder
+        return
+    end
+    holder:Hide()
+    if not (InCombatLockdown and InCombatLockdown()) then display.buffFailures = (display.buffFailures or 0) + 1 end
+    FC:Log("ERROR", "Sprint and Evasion display refused: %s", tostring(err))
+end
+
+-- Built once. A refusal during a fight is tried again after it.
+function FC:UpdateLeftIcons()
+    local _, class = UnitClass("player")
+    if class ~= "ROGUE" or not FC.Frame then return end
+    local display = FC.LeftIcons
+    if not display then
+        local path = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF"
+        FC.leftTimeFont = ChargeFont("ForeverClassesLeftTimeFont", 1, 1, 1)
+        FC.leftCountFont = ChargeFont("ForeverClassesLeftCountFont", 1, 1, 1)
+        if FC.leftTimeFont then FC.leftTimeFont:SetFont(path, 12, "OUTLINE") end
+        if FC.leftCountFont then FC.leftCountFont:SetFont(path, 15, "OUTLINE") end
+
+        display = CreateFrame("Frame", nil, FC.Frame)
+        display:SetSize(LEFT_ICON_SIZE, LEFT_ICON_SIZE)
+        display:SetPoint("RIGHT", FC.Frame, "LEFT", -8, 0)
+        display:EnableMouse(false)
+        display.debuffOverlays = {}
+        FC.LeftIcons = display
+    end
+    local enabled = (ForeverClassesDB and ForeverClassesDB.targetDebuffs ~= false) and true or false
+    UpdateLeftBuffs(display, enabled)
+    local overlay
+    if enabled then
+        overlay = GetAuraOverlay(display, display.debuffOverlays, "deadly poison", {
+            unit = "target", filter = "HARMFUL|PLAYER",
+            filters = { includeSpellIDs = DEADLY_POISON_IDS },
+            look = DEADLY_POISON_LOOK,
+        })
+    end
+    ShowOnlyOverlay(display.debuffOverlays, overlay)
+end
+
+-- "target" is somebody else now: have the game look again
+function FC:RefreshTargetDebuffs()
+    for _, overlay in pairs(FC.LeftIcons and FC.LeftIcons.debuffOverlays or {}) do
+        if overlay.ready then pcall(overlay.container.UpdateAllAuras, overlay.container) end
+    end
+    for _, btn in ipairs(FC.CooldownBar and FC.CooldownBar.slots or {}) do
+        for _, overlay in pairs(btn.debuffOverlays or {}) do
+            if overlay.ready then pcall(overlay.container.UpdateAllAuras, overlay.container) end
+        end
+    end
+end
+
+-- Builds displays ahead of time for spells waiting in a quick-swap drawer,
 -- because new ones may be refused during a fight
 function FC:PrepareChargeOverlays()
     local now = GetTime()
     if now < (FC.nextChargePrepare or 0) or (InCombatLockdown and InCombatLockdown()) then return end
     FC.nextChargePrepare = now + 2
-    local _, class = UnitClass("player")
-    if not CHARGE_BUFF_CLASSES[class] or not FC.GetCooldownSwapSlots then return end
+    local showDebuffs = ForeverClassesDB and ForeverClassesDB.targetDebuffs ~= false
+    if not FC.GetCooldownSwapSlots then return end
     for i, btn in ipairs(FC.CooldownBar.slots) do
         for _, stored in pairs(FC:GetCooldownSwapSlots(i) or {}) do
             local name = type(stored) == "table" and type(stored.name) == "string" and string.lower(strtrim(stored.name))
             if name and CHARGE_BUFF_IDS[name] then GetChargeOverlay(btn, name) end
+            local spec = name and showDebuffs and GetDebuffSpec(stored)
+            if spec then
+                btn.debuffOverlays = btn.debuffOverlays or {}
+                GetAuraOverlay(btn, btn.debuffOverlays, spec.key, spec)
+            end
         end
     end
 end
 
 -- A rank that is missing from the list is picked up the first time it is seen out of combat
-function FC:LearnChargeBuffID(cleanName, spellID)
+-- Attacks and other short buffs join the list the same way, so the game draws those too.
+function FC:LearnChargeBuffID(cleanName, spellID, duration)
+    if not spellID or IsSecret(spellID) or IsSideBuff(spellID) then return end
     local ids = CHARGE_BUFF_IDS[cleanName]
-    if not ids or not spellID or IsSecret(spellID) then return end
+    local isShort = duration and duration > 0 and duration < 900
+    if not ids and (isShort or IsAttackSpell(cleanName, spellID)) then
+        ids = {}
+        CHARGE_BUFF_IDS[cleanName] = ids
+    end
+    if not ids then return end
     for _, id in ipairs(ids) do
         if id == spellID then return end
     end
@@ -6460,6 +7161,178 @@ function FC:LearnChargeBuffID(cleanName, spellID)
 end
 
 local reportedCooldownErrors = {}
+
+-- ============================================================================
+-- Kick Alert
+-- Your interrupt lights up while the target casts something you can stop right now.
+-- In combat the game hides whether a cast can be interrupted, so that answer goes
+-- straight to the frames: it shows the glow, or a grey cross when kicking is useless.
+-- ============================================================================
+do
+    local KICK_NAMES = {
+        ["kick"] = true, ["pummel"] = true, ["shield bash"] = true, ["counterspell"] = true,
+        ["earth shock"] = true, ["silence"] = true, ["spell lock"] = true, ["feral charge"] = true,
+        ["wind shear"] = true, ["rebuke"] = true, ["skull bash"] = true, ["counter shot"] = true,
+    }
+    local KICK_IDS = {} -- the same spells for clients in other languages
+    for _, id in ipairs({ 1766, 1767, 1768, 1769, 6552, 6554, 72, 1671, 1672, 2139, 15487, 19244, 19647, 16979, 57994,
+        8042, 8044, 8045, 8046, 10412, 10413, 10414 }) do
+        KICK_IDS[id] = true
+    end
+
+    -- These interrupt in some versions of the game only: the spell's own text decides
+    local ASK_SPELL_TEXT = { ["earth shock"] = true, ["feral charge"] = true }
+    local interruptsHere = {}
+
+    local function IsKick(slotData)
+        if type(slotData) ~= "table" or slotData.type ~= "spell" then return false end
+        local name = slotData.cleanName or (slotData.name and string.lower(slotData.name)) or ""
+        if not KICK_NAMES[name] and not KICK_IDS[slotData.id or 0] then return false end
+        if not ASK_SPELL_TEXT[name] then return true end
+        if interruptsHere[name] == nil and C_Spell and C_Spell.GetSpellDescription then
+            local ok, text = pcall(C_Spell.GetSpellDescription, slotData.id)
+            if ok and not IsSecret(text) and type(text) == "string" and text ~= "" then
+                interruptsHere[name] = string.find(string.lower(text), "interrupt", 1, true) ~= nil
+            end
+        end
+        return interruptsHere[name] ~= false
+    end
+
+    -- Is an enemy target casting, and is the cast protected? The second answer may be hidden.
+    local function GetTargetCast()
+        if not UnitCastingInfo then return false end
+        local okEnemy, isEnemy = pcall(UnitCanAttack, "player", "target")
+        if okEnemy and not IsSecret(isEnemy) and not isEnemy then return false end
+        local ok, name, _, _, _, _, _, _, protected = pcall(UnitCastingInfo, "target")
+        if ok and type(name) ~= "nil" then return true, protected end
+        if UnitChannelInfo then
+            local okChannel, channel, _, _, _, _, _, channelProtected = pcall(UnitChannelInfo, "target")
+            if okChannel and type(channel) ~= "nil" then return true, channelProtected end
+        end
+        return false
+    end
+
+    local function CreateKickFrames(btn)
+        local glow = CreateFrame("Frame", nil, btn, BackdropTemplateString)
+        glow:SetAllPoints(btn)
+        glow:SetFrameLevel(btn:GetFrameLevel() + 12)
+        glow:EnableMouse(false)
+        glow:SetBackdrop({ edgeFile = "Interface\\Buttons\\WHITE8X8", edgeSize = 2 })
+        glow:SetBackdropBorderColor(0.35, 1.00, 0.95, 1.0)
+
+        local halo = glow:CreateTexture(nil, "OVERLAY")
+        halo:SetPoint("CENTER", glow, "CENTER", 0, 0)
+        halo:SetTexture("Interface\\Buttons\\UI-ActionButton-Border")
+        halo:SetBlendMode("ADD")
+        halo:SetVertexColor(0.35, 1.00, 0.95, 1.0)
+        glow.halo = halo
+
+        local pulse = halo:CreateAnimationGroup()
+        pulse:SetLooping("BOUNCE")
+        local fade = pulse:CreateAnimation("Alpha")
+        fade:SetFromAlpha(1.0)
+        fade:SetToAlpha(0.35)
+        fade:SetDuration(0.35)
+        glow.pulse = pulse
+        glow:Hide()
+
+        local shield = CreateFrame("Frame", nil, btn)
+        shield:SetAllPoints(btn)
+        shield:SetFrameLevel(btn:GetFrameLevel() + 12)
+        shield:EnableMouse(false)
+        local shade = shield:CreateTexture(nil, "BACKGROUND")
+        shade:SetAllPoints(shield)
+        shade:SetColorTexture(0, 0, 0, 0.55)
+        -- A grey cross, drawn here: the cast bar's shield picture is a different image on this client
+        shield.lines = {}
+        for layer = 1, 2 do
+            for direction = -1, 1, 2 do
+                local line = shield:CreateLine(nil, layer == 1 and "ARTWORK" or "OVERLAY")
+                if layer == 1 then line:SetColorTexture(0, 0, 0, 0.9) else line:SetColorTexture(0.80, 0.82, 0.86, 1) end
+                line.isOutline, line.direction = (layer == 1), direction
+                shield.lines[#shield.lines + 1] = line
+            end
+        end
+        shield:Hide()
+
+        btn.kickGlow, btn.kickShield = glow, shield
+    end
+
+    local function HideKickFrames(btn)
+        if btn.kickGlow and btn.kickGlow:IsShown() then
+            btn.kickGlow.pulse:Stop()
+            btn.kickGlow:Hide()
+        end
+        if btn.kickShield then btn.kickShield:Hide() end
+    end
+
+    local function ShowKickFrames(btn, protected)
+        if not btn.kickGlow then CreateKickFrames(btn) end
+        local glow, shield = btn.kickGlow, btn.kickShield
+        if type(protected) == "nil" then
+            glow:SetAlpha(1)
+            shield:SetAlpha(0)
+        elseif not (pcall(glow.SetAlphaFromBoolean, glow, protected, 0, 1)
+            and pcall(shield.SetAlphaFromBoolean, shield, protected, 1, 0)) then
+            HideKickFrames(btn) -- no answer: no alert beats a wrong one
+            return
+        end
+        if not glow:IsShown() then
+            local size = btn:GetWidth() or 32
+            glow.halo:SetSize(size * 1.75, size * 1.75)
+            for _, line in ipairs(shield.lines) do
+                local reach = size * (line.isOutline and 0.27 or 0.25)
+                line:SetThickness(size * (line.isOutline and 0.17 or 0.09))
+                line:SetStartPoint("CENTER", shield, -reach, -reach * line.direction)
+                line:SetEndPoint("CENTER", shield, reach, reach * line.direction)
+            end
+            glow:Show()
+            glow.pulse:Play()
+        end
+        shield:Show()
+    end
+
+    function FC:DrawKickAlerts()
+        local bar = FC.CooldownBar
+        if not bar or not bar.slots then return end
+        local slots = FC:GetCooldownSlots()
+        local isOn = bar:IsShown() and not FC.testCooldownsActive and ForeverClassesDB and ForeverClassesDB.kickAlert ~= false
+        local isCasting, protected -- read only when an interrupt is ready
+        for i, btn in ipairs(bar.slots) do
+            local show = false
+            if FC.testKick then
+                show = bar:IsShown() and i == FC.testKickSlot
+                protected = (FC.testKick == "protected")
+            elseif isOn and btn.visualState == "ready" and btn:IsShown() and IsKick(slots and slots[i]) then
+                if isCasting == nil then isCasting, protected = GetTargetCast() end
+                show = isCasting
+            end
+            if show then ShowKickFrames(btn, protected) else HideKickFrames(btn) end
+        end
+    end
+
+    function FC:FindKickSlot()
+        local slots = FC:GetCooldownSlots()
+        for i = 1, FC:GetCooldownSlotCount() do
+            if IsKick(slots and slots[i]) then return i, slots[i].name end
+        end
+        return nil
+    end
+
+    -- /fc kickdebug: what the game tells us about each cast of the target
+    function FC:ReportTargetCast(event)
+        local isCasting, protected = GetTargetCast()
+        if not isCasting then return end
+        local answer
+        if type(protected) == "nil" then answer = "no answer"
+        elseif IsSecret(protected) then answer = "hidden (the game decides)"
+        else answer = protected and "cannot be interrupted" or "can be interrupted" end
+        local slot, name = FC:FindKickSlot()
+        local btn = slot and FC.CooldownBar and FC.CooldownBar.slots[slot]
+        print(string.format("|cff00ccff[ForeverClasses]|r Target cast: %s | %s | %s: %s", answer,
+            tostring(event):gsub("UNIT_SPELLCAST_", ""), tostring(name or "no interrupt on your bar"), tostring(btn and btn.visualState)))
+    end
+end
 
 function FC:UpdateCooldowns()
     FC.lastCooldownDraw = GetTime()
@@ -6501,7 +7374,10 @@ function FC:UpdateCooldowns()
             for i = 1, MAX_COOLDOWN_SLOTS do
                 local btn = FC.CooldownBar.slots[i]
                 local d = testList[i]
-                if btn then FC:UpdateChargeOverlay(btn, nil) end
+                if btn then
+                    FC:UpdateChargeOverlay(btn, nil)
+                    FC:UpdateDebuffOverlay(btn, nil)
+                end
                 if i <= slotCount and d and btn then
                     btn.icon:SetTexture(d.icon)
                     btn.icon:Show()
@@ -6517,8 +7393,7 @@ function FC:UpdateCooldowns()
                         btn.cooldownText:SetText(FormatCooldownTime(d.buff))
                         btn.cooldownText:SetTextColor(1.0, 0.88, 0.2, 1.0)
                         btn.cooldownText:Show()
-                        btn.cooldown:SetCooldown(now, d.buff)
-                        btn.cooldown:Show()
+                        btn.cooldown:Hide()
                     elseif d.cd > 0 then
                         -- On Cooldown State: Dimmed icon & white countdown
                         btn.border:SetBackdropBorderColor(0.25, 0.25, 0.25, 0.9)
@@ -6578,6 +7453,16 @@ function FC:UpdateCooldowns()
             end
 
             if slotData and (slotData.id or slotData.name) and slotData.icon and slotData.icon ~= "Interface\\Icons\\INV_Misc_QuestionMark" then
+                -- Another ability came into this slot: forget what belonged to the last one
+                if btn.shownSlotData ~= slotData then
+                    btn.shownSlotData = slotData
+                    btn.wasOnCooldown = nil
+                    btn.lastCooldownDuration = nil
+                    btn.lastCheckTime = nil
+                    slotData.actionSlot = nil
+                    slotData.noRange = nil
+                end
+
                 local displayIcon = slotData.icon
                 if slotData.name and (not slotData.cleanName or slotData._cachedForName ~= slotData.name) then
                     slotData.cleanName = string.lower((strtrim and strtrim(slotData.name)) or string.match(slotData.name, "^%s*(.-)%s*$") or slotData.name)
@@ -6590,7 +7475,8 @@ function FC:UpdateCooldowns()
 
                 if (isStealthSlot or isProwlSlot) and FC.isStealthed then
                     local activeIcon = nil
-                    if GetShapeshiftFormInfo and GetNumShapeshiftForms and GetNumShapeshiftForms() > 0 then
+                    -- For a Druid the first form is Bear Form, so Prowl keeps its own icon
+                    if isStealthSlot and GetShapeshiftFormInfo and GetNumShapeshiftForms and GetNumShapeshiftForms() > 0 then
                         local formIcon = GetShapeshiftFormInfo(1)
                         if formIcon and formIcon ~= slotData.icon then
                             activeIcon = formIcon
@@ -6623,6 +7509,8 @@ function FC:UpdateCooldowns()
                     buffStacks, buffInstanceID = nil, nil -- unreadable in combat: no number beats a wrong one
                 end
 
+                FC:UpdateDebuffOverlay(btn, not isActiveBuff and slotData or nil)
+
                 -- 2. Query Cooldown
                 local cdStart, cdDuration, cdEnable, cdModRate, _, _, cdObject = FC:GetCooldownData(slotData)
                 local isOnCooldown = (cdObject ~= nil)
@@ -6654,7 +7542,7 @@ function FC:UpdateCooldowns()
 
                 -- 3. Check Active Totem in the world
                 local totemData = nil
-                if cleanSlot and cleanSlot:find("totem", 1, true) then
+                if IsTotemName(cleanSlot) then
                     totemData = FC:GetTotemData(slotData.name, slotData.baseName or cleanSlot)
                 end
 
@@ -6682,24 +7570,10 @@ function FC:UpdateCooldowns()
                         btn.lastCdText = nil
                         btn.cooldownText:Hide()
                     end
-                    pcall(btn.cooldown.SetHideCountdownNumbers, btn.cooldown, true)
-
-                    local isIndefiniteBuff = (not buffDuration or buffDuration <= 0 or (buffRemaining and buffRemaining >= 900))
-                    local bStart = not isIndefiniteBuff and (buffStart or (buffDuration and buffDuration > 0 and (now - (buffDuration - buffRemaining)))) or nil
-                    local bDur = not isIndefiniteBuff and buffDuration or nil
-                    if bStart and bDur and bStart > 0 and bDur > 0 then
-                        if btn.lastCdStart ~= bStart or btn.lastCdDur ~= bDur or btn.needsCooldownRefresh or FC.needsCooldownRefresh then
-                            btn.lastCdStart = bStart
-                            btn.lastCdDur = bDur
-                            btn.needsCooldownRefresh = false
-                            pcall(btn.cooldown.SetCooldown, btn.cooldown, bStart, bDur)
-                        end
-                        btn.cooldown:Show()
-                    else
-                        btn.lastCdStart = nil
-                        btn.lastCdDur = nil
-                        btn.cooldown:Hide()
-                    end
+                    -- No clock shadow while the buff is up, so the icon stays bright
+                    btn.lastCdStart = nil
+                    btn.lastCdDur = nil
+                    btn.cooldown:Hide()
 
                 elseif isOnCooldown then
                     -- On Cooldown State: Dimmed icon & clean white countdown timer & sweep
@@ -6736,14 +7610,13 @@ function FC:UpdateCooldowns()
                     btn.cooldown:Show()
 
                 elseif totemData and totemData.remaining > 0 then
-                    -- Active Totem State: Amber / Warm Gold border, full brightness icon, remaining duration text & sweep
+                    -- Active Totem State: Amber / Warm Gold border, full brightness icon, remaining duration text
                     btn.isSecretOnCD = false
                     if btn.visualState ~= "totem" then
                         btn.visualState = "totem"
                         btn.border:SetBackdropBorderColor(1.00, 0.75, 0.15, 1.0)
                         btn.icon:SetVertexColor(1.0, 1.0, 1.0)
                     end
-                    pcall(btn.cooldown.SetHideCountdownNumbers, btn.cooldown, true)
 
                     local txt = FormatCooldownTime(totemData.remaining)
                     if btn.lastCdText ~= txt then
@@ -6753,19 +7626,9 @@ function FC:UpdateCooldowns()
                     btn.cooldownText:SetTextColor(1.00, 0.85, 0.20, 1.0) -- Gold countdown text
                     btn.cooldownText:Show()
 
-                    local tStart = tonumber(totemData.start) or 0
-                    local tDur = tonumber(totemData.duration) or 0
-                    if tStart > 0 and tDur > 0 then
-                        if btn.lastCdStart ~= tStart or btn.lastCdDur ~= tDur or btn.needsCooldownRefresh or FC.needsCooldownRefresh then
-                            btn.lastCdStart = tStart
-                            btn.lastCdDur = tDur
-                            btn.needsCooldownRefresh = false
-                            pcall(btn.cooldown.SetCooldown, btn.cooldown, tStart, tDur)
-                        end
-                        btn.cooldown:Show()
-                    else
-                        btn.cooldown:Hide()
-                    end
+                    btn.lastCdStart = nil
+                    btn.lastCdDur = nil
+                    btn.cooldown:Hide()
 
                 else
                     -- Off-Cooldown State: Check Range, Power & Usability
@@ -6895,6 +7758,7 @@ function FC:UpdateCooldowns()
 
             else
                 FC:UpdateChargeOverlay(btn, nil)
+                FC:UpdateDebuffOverlay(btn, nil)
                 btn.spellID = nil
                 btn.spellName = nil
                 btn.itemID = nil
@@ -6905,6 +7769,7 @@ function FC:UpdateCooldowns()
                 btn.countText:Hide()
                 btn.cooldown:Hide()
                 btn.icon:Hide()
+                btn.shownSlotData = nil
                 btn.wasOnCooldown = nil
                 btn.lastCooldownDuration = nil
 
@@ -6924,6 +7789,7 @@ function FC:UpdateCooldowns()
         FC.hasActiveCooldowns = hasActiveAny
         FC.needsCooldownRefresh = false
     end)
+    pcall(FC.DrawKickAlerts, FC)
 
     -- Show each distinct failure once instead of silently freezing the bar
     if not okUpdate then
@@ -6993,7 +7859,7 @@ function FC:UpdateCooldownBarLayout()
 
     local fontSize = math.max(12, math.min(18, math.floor(size * 0.38)))
     local countFontSize = math.max(10, fontSize - 3)
-    FC:SetChargeFontSizes(fontSize, countFontSize)
+    FC:SetChargeFontSizes(fontSize, countFontSize, size)
     for i = 1, (MAX_COOLDOWN_SLOTS or 7) do
         local btn = FC.CooldownBar.slots[i]
         if btn then
@@ -7434,10 +8300,7 @@ function FC:UpdateComboPoints()
     local isRogue = (classToken == "ROGUE")
     local isCatDruid = false
     if classToken == "DRUID" then
-        local form = GetShapeshiftForm and GetShapeshiftForm()
-        if form == 3 then
-            isCatDruid = true
-        end
+        isCatDruid = (GetDruidForm() == "cat")
     end
 
     if not isRogue and not isCatDruid and not isTesting then
@@ -7792,6 +8655,7 @@ end
 
 local POISON_ICON_SIZE = 24
 local POISON_BADGE_COLORS = {
+    NONE = { border = { 0.25, 0.25, 0.25 }, text = { 0.6, 0.6, 0.6 }, line = { 0.3, 0.3, 0.3 } }, -- no weapon in this hand
     ACTIVE  = { border = { 0.30, 0.31, 0.35 }, text = { 1.00, 1.00, 1.00 }, line = { 0.31, 0.72, 0.40 } },
     LOW     = { border = { 1.00, 0.72, 0.10 }, text = { 1.00, 0.72, 0.10 }, line = { 1.00, 0.72, 0.10 } },
     MISSING = { border = { 0.90, 0.20, 0.20 }, text = { 1.00, 0.31, 0.31 } },
@@ -7907,9 +8771,10 @@ function FC:PaintPoisonBadge(badge, state, charges, secondsLeft)
         badge.box:SetBackdropBorderColor(c.border[1], c.border[2], c.border[3], 0.95)
     end
     badge.chargesText:SetTextColor(c.text[1], c.text[2], c.text[3], 1)
-    badge.icon:SetDesaturated(state == "MISSING")
-    if state == "MISSING" then
-        badge.chargesText:SetText("!")
+    badge.icon:SetDesaturated(state == "MISSING" or state == "NONE")
+    badge.icon:SetAlpha(state == "NONE" and 0.35 or 1)
+    if state == "MISSING" or state == "NONE" then
+        badge.chargesText:SetText(state == "MISSING" and "!" or "")
         badge.durationBar:Hide()
         return
     end
@@ -7919,10 +8784,36 @@ function FC:PaintPoisonBadge(badge, state, charges, secondsLeft)
     badge.durationBar:Show()
 end
 
+-- Poison sounds only say that something changed; the icon's color is the lasting reminder.
+-- Both weapons often run low together, so sounds keep a distance.
+local POISON_SOUND_GAP = 30
+local POISON_MESSAGE_GAP = 300
+
+local function PlayPoisonSound(always)
+    if ForeverClassesDB.poisonSoundAlert == false then return end
+    local now = GetTime()
+    if not always and FC.lastPoisonSound and now - FC.lastPoisonSound < POISON_SOUND_GAP then return end
+    FC.lastPoisonSound = now
+    PlaySound(8959, "Master")
+end
+
+-- Is there something in this hand that takes poison? No bare hand, held item or fishing pole.
+local function HasPoisonableWeapon(slotID)
+    if not GetInventoryItemID then return true end
+    local itemID = GetInventoryItemID("player", slotID)
+    if not itemID then return false end
+    if C_Item and C_Item.GetItemInfoInstant then
+        local ok, _, _, _, _, _, classID, subClassID = pcall(C_Item.GetItemInfoInstant, itemID)
+        if ok and classID then return classID == 2 and subClassID ~= 20 end
+    end
+    return true
+end
+
 function FC:UpdatePoisonSlot(slot, hasEnchant, expirationMs, charges, enchantID)
     if not slot then return end
 
     if hasEnchant then
+        slot.hadPoison, slot.missingSince, slot.missingTold = true, nil, nil
         local secondsLeft = math.floor((expirationMs or 0) / 1000)
         slot.currentExp = secondsLeft
         slot.currentCharges = charges
@@ -7946,24 +8837,26 @@ function FC:UpdatePoisonSlot(slot, hasEnchant, expirationMs, charges, enchantID)
 
         if isLow then
             slot.state = "LOW"
-            if ForeverClassesDB.poisonSoundAlert and (slot.lastCharges and slot.lastCharges > threshold) then
-                PlaySound(8959, "Master")
+            if slot.canWarnLow then
+                slot.canWarnLow = false -- until this weapon has a good poison again
+                PlayPoisonSound()
             end
         else
             slot.state = "ACTIVE"
+            slot.canWarnLow = true
         end
 
         FC:PaintPoisonBadge(slot, slot.state, charges, secondsLeft)
-        slot.lastCharges = charges
     else
+        slot.missingSince = slot.missingSince or GetTime()
+        slot.canWarnLow = false
         slot.poisonName = nil
         slot.poisonIcon = nil
         slot.currentExp = nil
         slot.currentCharges = nil
         slot.lastEnchantID = nil
         slot.poisonResolved = nil
-        slot.lastCharges = nil
-        slot.state = "MISSING"
+        slot.state = HasPoisonableWeapon(slot.slotID) and "MISSING" or "NONE"
 
         local equipTexture = GetInventoryItemTexture and GetInventoryItemTexture("player", slot.slotID)
         if equipTexture then
@@ -7975,7 +8868,7 @@ function FC:UpdatePoisonSlot(slot, hasEnchant, expirationMs, charges, enchantID)
                 slot.icon:SetTexture("Interface\\Icons\\INV_Weapon_ShortBlade_05")
             end
         end
-        FC:PaintPoisonBadge(slot, "MISSING")
+        FC:PaintPoisonBadge(slot, slot.state)
     end
 end
 
@@ -8007,10 +8900,20 @@ function FC:UpdatePoisonTracker()
     end
     FC:UpdatePoisonSlot(FC.PoisonMH, hasMH, mhExp, mhCharges, mhEnchantID)
     FC:UpdatePoisonSlot(FC.PoisonOH, hasOH, ohExp, ohCharges, ohEnchantID)
+    if not inLockdown then
+        for _, slot in ipairs({ FC.PoisonMH, FC.PoisonOH }) do
+            -- Two seconds, because the game can lose sight of a poison for a moment
+            if slot.hadPoison and slot.missingSince and not slot.missingTold and GetTime() - slot.missingSince >= 2 then
+                FC:CheckMissingPoisonReminder("Ran out")
+                break
+            end
+        end
+    end
 
     if ForeverClassesDB.poisonAutoHide then
-        local mhActive = FC.PoisonMH and FC.PoisonMH.state == "ACTIVE"
-        local ohActive = FC.PoisonOH and FC.PoisonOH.state == "ACTIVE"
+        -- An empty hand needs no poison
+        local mhActive = FC.PoisonMH and (FC.PoisonMH.state == "ACTIVE" or FC.PoisonMH.state == "NONE")
+        local ohActive = FC.PoisonOH and (FC.PoisonOH.state == "ACTIVE" or FC.PoisonOH.state == "NONE")
         if mhActive and ohActive then
             if FC.PoisonBar:IsShown() and not (FC.PoisonFlyout and FC.PoisonFlyout:IsShown()) then
                 if not inLockdown then
@@ -8264,7 +9167,9 @@ local function PlacePoisonFlyout(menu, anchorFrame, targetSlotID)
     local left = (hud:GetLeft() or 0) * scale - gap
     local right = (hud:GetRight() or 0) * scale + gap
     local bottom = (anchorFrame:GetBottom() or 0) * scale
-    local width = menu:GetWidth() or 0
+    local menuScale = FC:GetHudScale()
+    menu:SetScale(menuScale)
+    local width = (menu:GetWidth() or 0) * menuScale
 
     local openLeft = (targetSlotID == 16)
     if openLeft and left - width < 0 then
@@ -8276,9 +9181,9 @@ local function PlacePoisonFlyout(menu, anchorFrame, targetSlotID)
     menu.opensLeft = openLeft
     menu:ClearAllPoints()
     if openLeft then
-        menu:SetPoint("BOTTOMRIGHT", UIParent, "BOTTOMLEFT", left, bottom)
+        menu:SetPoint("BOTTOMRIGHT", UIParent, "BOTTOMLEFT", left / menuScale, bottom / menuScale)
     else
-        menu:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", right, bottom)
+        menu:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", right / menuScale, bottom / menuScale)
     end
 end
 
@@ -8309,22 +9214,35 @@ function FC:OnBagUpdateDelayed()
     end
 end
 
-function FC:CheckMissingPoisonReminder(triggerContext)
+-- News (a poison just ran out) comes with a sound, once. While nothing changes there is only a
+-- message now and then. A ready check always tells you: the fight is about to start.
+function FC:CheckMissingPoisonReminder(triggerContext, isReadyCheck)
     if not ForeverClassesDB or ForeverClassesDB.poisonReminders == false then return end
     if ForeverClassesDB.showPoisonTracker == false then return end
     local _, classToken = UnitClass("player")
-    if classToken ~= "ROGUE" then return end
+    if classToken ~= "ROGUE" or not FC.PoisonMH or not FC.PoisonOH then return end
 
     local hasMH, _, _, _, hasOH = GetWeaponEnchantInfo()
-    if not hasMH or not hasOH then
-        local missing = {}
-        if not hasMH then table.insert(missing, "Main-Hand") end
-        if not hasOH then table.insert(missing, "Off-Hand") end
-        DEFAULT_CHAT_FRAME:AddMessage(string.format("|cff00ccff[ForeverClasses]|r |cffffd100Poison Reminder (%s):|r Missing poison on |cffff4444%s|r weapon!", triggerContext or "Notice", table.concat(missing, " & ")))
-        if ForeverClassesDB.poisonSoundAlert ~= false then
-            PlaySound(8959, "Master")
+    if IsSecret(hasMH) or IsSecret(hasOH) then return end
+
+    local missing, isNews = {}, false
+    for _, hand in ipairs({ { FC.PoisonMH, hasMH, "Main-Hand" }, { FC.PoisonOH, hasOH, "Off-Hand" } }) do
+        local slot, hasPoison, label = hand[1], hand[2], hand[3]
+        if not hasPoison then
+            if HasPoisonableWeapon(slot.slotID) then
+                missing[#missing + 1] = label
+                if not slot.missingTold then isNews = true end
+            end
+            slot.missingTold = true
         end
     end
+    if #missing == 0 then return end
+
+    local now = GetTime()
+    if not isReadyCheck and not isNews and FC.lastPoisonMessage and now - FC.lastPoisonMessage < POISON_MESSAGE_GAP then return end
+    FC.lastPoisonMessage = now
+    DEFAULT_CHAT_FRAME:AddMessage(string.format("|cff00ccff[ForeverClasses]|r |cffffd100Poison Reminder (%s):|r Missing poison on |cffff4444%s|r weapon!", triggerContext or "Notice", table.concat(missing, " & ")))
+    if isReadyCheck or isNews then PlayPoisonSound(isReadyCheck) end
 end
 
 function FC:FormatTotemTime(s)
@@ -8464,6 +9382,10 @@ function FC:UpdateTotemTimes()
     local now = GetTime()
     local hasExpired = false
     local isTesting = (FC.testTotems ~= nil)
+    if not isTesting and FC:DropDestroyedTotems() then
+        FC:UpdateTotems()
+        return
+    end
 
     for i = 1, 4 do
         local btn = FC.TotemBar.buttons and FC.TotemBar.buttons[i]
@@ -8533,6 +9455,7 @@ function FC:UpdateTotems()
         FC.activeTotemSlots = FC.activeTotemSlots or {}
         FC.totemPositions = FC.totemPositions or {}
 
+        if inCombat then FC:DropDestroyedTotems(true) end
         if not inCombat and GetTotemInfo then
             -- Out of combat: Safely sync from native GetTotemInfo
             for slot = 1, 4 do
@@ -8564,7 +9487,9 @@ function FC:UpdateTotems()
                             icon = icon,
                         }
                         local prevPos = FC.totemPositions[slot]
-                        if not prevPos or prevPos.startTime ~= numStart or prevPos.name ~= totemName then
+                        -- The game's start time and ours differ a little for the same totem. Taking that
+                        -- for a new totem would move its spot to wherever you stand after the fight.
+                        if not prevPos or math.abs(prevPos.startTime - numStart) > 2 or CleanTotemName(prevPos.name) ~= sClean then
                             local curX, curY, contID = GetPlayerWorldCoordinates()
                             if curX and curY and contID then
                                 FC.totemPositions[slot] = {
@@ -8702,8 +9627,7 @@ function FC:ApplyConfig()
     if not FC.Frame then return end
 
     local db = ForeverClassesDB
-    FC.Frame:ClearAllPoints()
-    FC.Frame:SetPoint(db.point or "CENTER", UIParent, db.relativePoint or "CENTER", db.x or 0, db.y or -140)
+    FC:PlaceHud()
     FC.Frame:SetSize(db.barWidth + 6, db.healthHeight + db.powerHeight + 11)
 
     if FC.HealthBar then
@@ -8757,10 +9681,17 @@ FC.HEALTH_REDRAW_GAP = 0.10
 FC.COOLDOWN_REDRAW_GAP = 0.05
 
 local healthDirty, cooldownsDirty, actionSlotsDirty = false, false, false
+local kickEvent = nil -- the target started, changed or ended a cast
 local redrawFrame = CreateFrame("Frame") -- own frame: keeps running while the HUD is hidden
 redrawFrame:Hide()
 redrawFrame:SetScript("OnUpdate", function(self)
     local now = GetTime()
+    if kickEvent then
+        local event = kickEvent
+        kickEvent = nil
+        pcall(FC.DrawKickAlerts, FC)
+        if FC.kickDebug then pcall(FC.ReportTargetCast, FC, event) end
+    end
     if healthDirty and now - (FC.lastHealthDraw or 0) >= FC.HEALTH_REDRAW_GAP then
         healthDirty = false
         FC:UpdateHealth()
@@ -8778,6 +9709,11 @@ end)
 
 function FC:RequestHealthUpdate()
     healthDirty = true
+    redrawFrame:Show()
+end
+
+function FC:RequestKickAlert(event)
+    kickEvent = event
     redrawFrame:Show()
 end
 
@@ -8835,6 +9771,7 @@ eventFrame:RegisterEvent("PLAYER_REGEN_DISABLED")
 eventFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
 eventFrame:RegisterEvent("PLAYER_TARGET_CHANGED")
 pcall(eventFrame.RegisterEvent, eventFrame, "UNIT_HEAL_PREDICTION")
+pcall(eventFrame.RegisterUnitEvent, eventFrame, "UNIT_SPELLCAST_SENT", "player")
 eventFrame:RegisterEvent("UNIT_SPELLCAST_START")
 eventFrame:RegisterEvent("UNIT_SPELLCAST_STOP")
 eventFrame:RegisterEvent("UNIT_SPELLCAST_DELAYED")
@@ -8844,6 +9781,8 @@ eventFrame:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
 eventFrame:RegisterEvent("UNIT_SPELLCAST_CHANNEL_START")
 eventFrame:RegisterEvent("UNIT_SPELLCAST_CHANNEL_STOP")
 eventFrame:RegisterEvent("UNIT_SPELLCAST_CHANNEL_UPDATE")
+pcall(eventFrame.RegisterUnitEvent, eventFrame, "UNIT_SPELLCAST_INTERRUPTIBLE", "target")
+pcall(eventFrame.RegisterUnitEvent, eventFrame, "UNIT_SPELLCAST_NOT_INTERRUPTIBLE", "target")
 eventFrame:RegisterEvent("CVAR_UPDATE")
 pcall(eventFrame.RegisterEvent, eventFrame, "UNIT_COMBO_POINTS")
 eventFrame:RegisterEvent("PLAYER_DEAD")
@@ -9035,13 +9974,21 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
             FC.wandHoldUntil = (not FC.wandActive) and (GetTime() + 3) or nil
             FC.cooldownGeneration = FC.cooldownGeneration + 1
         end
+    elseif event == "UNIT_SPELLCAST_SENT" then
+        -- unit, target name, cast id, spell id
+        FC.lastSentCast = nil
+        if arg1 == "player" and not IsSecret(arg2) and not IsSecret(arg4) and type(arg2) == "string" and arg2 ~= "" then
+            FC.lastSentCast = { target = arg2, spellID = arg4 }
+        end
     elseif event == "PLAYER_REGEN_DISABLED" then
+        FC:SendHudBack()
         FC.cooldownGeneration = FC.cooldownGeneration + 1
         if FC.HideFlyout then FC:HideFlyout() end
         if FC.HidePoisonFlyout then FC:HidePoisonFlyout() end
         if FC.Frame and FC.Frame.isMoving then
             FC.Frame:StopMovingOrSizing()
             FC.Frame.isMoving = false
+            FC:SaveHudPosition()
         end
         FC.inCombat = true
         FC.previousComboPoints = 0
@@ -9063,6 +10010,9 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
         FC.needsCooldownRefresh = true
         FC.buffsDirty = true
         FC:LogShield("COMBAT", "LEAVE (PLAYER_REGEN_ENABLED)")
+        if FC.placeHudAfterCombat then FC:PlaceHud() end
+        FC:SendHudBack()
+        FC:UpdateLeftIcons()
         if FC.RequestFadeCheck then FC:RequestFadeCheck() end
 
         FC:UpdateHealth()
@@ -9083,7 +10033,7 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
     elseif event == "BAG_UPDATE_DELAYED" then
         if FC.OnBagUpdateDelayed then pcall(FC.OnBagUpdateDelayed, FC) end
     elseif event == "READY_CHECK" then
-        if FC.CheckMissingPoisonReminder then pcall(FC.CheckMissingPoisonReminder, FC, "Ready Check") end
+        if FC.CheckMissingPoisonReminder then pcall(FC.CheckMissingPoisonReminder, FC, "Ready Check", true) end
     elseif event == "PLAYER_TARGET_CHANGED" or event == "UNIT_COMBO_POINTS" then
         if event == "PLAYER_TARGET_CHANGED" then
             FC.previousComboPoints = 0
@@ -9093,6 +10043,7 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
                 FC.Frame:SetAlpha(1.0)
             end
             if FC.RequestFadeCheck then FC:RequestFadeCheck() end
+            FC:RefreshTargetDebuffs()
             FC:RequestCooldownUpdate()
         end
         pcall(function() FC:UpdateComboPoints() end)
@@ -9336,7 +10287,7 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
                                     aName = sInfo.name
                                 end
                             end
-                            if aName and not IsSecret(aName) then
+                            if aName and not IsSecret(aName) and not IsSideBuff(aura.spellId) then
                                 local clean = string.lower((strtrim and strtrim(aName)) or aName)
                                 local instID = aura.auraInstanceID
                                 if instID then
@@ -9621,6 +10572,8 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
         FC.needsCooldownRefresh = true
         FC:RequestCooldownUpdate()
         pcall(function() FC:UpdateTotems() end)
+    elseif event == "UNIT_SPELLCAST_INTERRUPTIBLE" or event == "UNIT_SPELLCAST_NOT_INTERRUPTIBLE" then
+        FC:RequestKickAlert(event)
     elseif event == "UNIT_HEAL_PREDICTION" 
         or event == "UNIT_SPELLCAST_START"
         or event == "UNIT_SPELLCAST_STOP"
@@ -9631,6 +10584,9 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
         or event == "UNIT_SPELLCAST_CHANNEL_START"
         or event == "UNIT_SPELLCAST_CHANNEL_STOP"
         or event == "UNIT_SPELLCAST_CHANNEL_UPDATE" then
+        if arg1 == "target" and event ~= "UNIT_HEAL_PREDICTION" then
+            FC:RequestKickAlert(event)
+        end
         if arg1 == "player" then
             FC:RequestHealthUpdate()
             if FC.RequestFadeCheck then FC:RequestFadeCheck() end
@@ -9694,15 +10650,28 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
                         FC.needsCooldownRefresh = true
                     end
 
+                    -- Your totems jump to where you stand
+                    if (clean == "totemic call" or clean == "totemic projection") and FC.activeTotemSlots then
+                        local x, y, continentID = GetPlayerWorldCoordinates()
+                        FC.totemPositions = FC.totemPositions or {}
+                        for slot = 1, 4 do
+                            local totem = FC.activeTotemSlots[slot]
+                            FC.totemPositions[slot] = totem and x and y and continentID and {
+                                x = x, y = y, continentID = continentID,
+                                startTime = totem.startTime, name = totem.name,
+                            } or nil
+                        end
+                    end
+
                     if clean == "totemic recall" then
                         for k in pairs(FC.activeCooldowns) do
-                            if k:find("totem") and not (k:find("grounding") or k:find("earthbind") or k:find("stoneclaw") or k:find("mana tide")) then
+                            if IsTotemName(k) and not (k:find("grounding") or k:find("earthbind") or k:find("stoneclaw") or k:find("mana tide")) then
                                 FC.activeCooldowns[k] = nil
                             end
                         end
                         FC.activeTotemSlots = {}
                         FC.totemPositions = {}
-                    elseif clean:find("totem") then
+                    elseif IsTotemName(clean) then
                         local sClean = CleanTotemName(clean)
                         local slot = TOTEM_SPELL_SLOTS[sClean]
                         if not slot then
@@ -9826,12 +10795,12 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
                     FC.activeBuffs = FC.activeBuffs or {}
 
                     local buffDur = FC:GetSpellBuffDuration(clean)
-                    if buffDur and buffDur > 0 and clean ~= "slice and dice" then
+                    if buffDur and buffDur > 0 and clean ~= "slice and dice" and not ONE_USE_BUFFS[clean] and not IsAttackSpell(clean, castSpellID) then
                         local isSelfBuff = clean:find("^seal of ")
                         if not isSelfBuff then
                             local selfOnly = {
                                 ["divine shield"] = true, ["divine protection"] = true, ["holy shield"] = true, ["righteous fury"] = true,
-                                ["sprint"] = true, ["evasion"] = true, ["blade flurry"] = true, ["adrenaline rush"] = true, ["ghostly strike"] = true,
+                                ["sprint"] = true, ["evasion"] = true, ["blade flurry"] = true, ["adrenaline rush"] = true,
                                 ["bloodrage"] = true, ["berserker rage"] = true, ["shield wall"] = true, ["retaliation"] = true,
                                 ["recklessness"] = true, ["last stand"] = true, ["death wish"] = true, ["sweeping strikes"] = true, ["shield block"] = true,
                                 ["lightning shield"] = true, ["water shield"] = true, ["elemental mastery"] = true, ["nature's swiftness"] = true,
@@ -9842,6 +10811,8 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
                             }
                             if selfOnly[clean] then
                                 isSelfBuff = true
+                            elseif WasCastOnSomeoneElse(castSpellID) then
+                                isSelfBuff = false
                             elseif not UnitExists("target") or (UnitIsUnit and UnitIsUnit("target", "player")) then
                                 isSelfBuff = true
                             elseif UnitExists("target") and ((UnitCanAssist and not UnitCanAssist("player", "target")) or (UnitIsEnemy and UnitIsEnemy("player", "target"))) then
@@ -9883,6 +10854,8 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
                     if isShieldSpell then
                         local isCastOnPlayer = true
                         if UnitExists("target") and not (UnitIsUnit and UnitIsUnit("target", "player")) and UnitCanAssist and UnitCanAssist("player", "target") then
+                            isCastOnPlayer = false
+                        elseif WasCastOnSomeoneElse(castSpellID) then
                             isCastOnPlayer = false
                         end
                         FC:LogShield("SHIELD_CAST", "spell=%s id=%s onPlayer=%s", clean, tostring(castSpellID), tostring(isCastOnPlayer))
