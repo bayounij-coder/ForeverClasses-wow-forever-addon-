@@ -629,7 +629,7 @@ function FC:CreateConfigWindow()
     local getMetadata = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
     local versionText = header:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     versionText:SetPoint("LEFT", titleText, "RIGHT", 8, -1)
-    versionText:SetText("v" .. ((getMetadata and getMetadata("ForeverClasses", "Version")) or "1.0.4"))
+    versionText:SetText("v" .. ((getMetadata and getMetadata("ForeverClasses", "Version")) or "1.0.5"))
 
     -- Close Button
     local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")

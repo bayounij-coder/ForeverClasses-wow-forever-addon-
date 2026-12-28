@@ -2,7 +2,7 @@
 ## Title: |cff00ccffForeverClasses|r
 ## Notes: Lightweight Personal Resource HUD (Health, Power, Upcoming Heals) for WoW Forever
 ## Author: Miloud
-## Version: 1.0.4
+## Version: 1.0.5
 ## SavedVariables: ForeverClassesDB
 
 Config.lua

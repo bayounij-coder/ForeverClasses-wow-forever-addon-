@@ -9917,7 +9917,7 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, ..
         end
         local ver = (C_AddOns and C_AddOns.GetAddOnMetadata and C_AddOns.GetAddOnMetadata("ForeverClasses", "Version"))
             or (GetAddOnMetadata and GetAddOnMetadata("ForeverClasses", "Version"))
-            or "1.0.4"
+            or "1.0.5"
         DEFAULT_CHAT_FRAME:AddMessage(string.format("|cff00ccff[ForeverClasses]|r v%s Loaded. Type |cff00ff00/fc|r or click the Minimap icon for settings.", ver))
     elseif event == "PLAYER_ENTERING_WORLD" then
         FC.playerCharKey = nil
